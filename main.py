@@ -83,8 +83,24 @@ def main():
         from mpris_server import MPRISServer
         media_server = MPRISServer(audio_engine=audio_engine, window=player_widget)
 
+    # Servidor Remoto tipo Spotify Connect (HTTP + WebSocket + mDNS + UDP LAN)
+    remote_server = None
+    try:
+        from remote_server import RemoteConnectServer
+        remote_server = RemoteConnectServer(audio_engine=audio_engine, config=config, window=player_widget)
+        player_widget.remote_server = remote_server
+        if config.get("remote_enabled", True):
+            remote_server.start()
+    except Exception as e:
+        print(f"[Main] Error inicializando RemoteConnectServer: {e}")
+
     # Limpieza al cerrar la aplicación
     def _cleanup():
+        if remote_server and hasattr(remote_server, "shutdown"):
+            try:
+                remote_server.shutdown()
+            except Exception:
+                pass
         if hasattr(media_server, "shutdown"):
             try:
                 media_server.shutdown()

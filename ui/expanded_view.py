@@ -1784,6 +1784,7 @@ class ExpandedPageView(QWidget):
     change_background_requested = pyqtSignal()
     toggle_art_mode_requested = pyqtSignal()
     open_add_link_requested = pyqtSignal()
+    open_remote_connect_requested = pyqtSignal()
 
     def __init__(
         self,
@@ -2093,6 +2094,14 @@ class ExpandedPageView(QWidget):
         self.btn_set_folder.setStyleSheet(card_btn_style)
         self.btn_set_folder.clicked.connect(self.choose_music_folder_requested)
         self.settings_grid_layout.addWidget(self.btn_set_folder, 0, 4)
+
+        self.btn_set_remote = QPushButton("📱 Conectar Teléfono", self.settings_cards_container)
+        self.btn_set_remote.setFixedHeight(32)
+        self.btn_set_remote.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_set_remote.setToolTip("Conectar con reproductor.tlfno (QR, PIN y Wi-Fi)")
+        self.btn_set_remote.setStyleSheet(card_btn_style)
+        self.btn_set_remote.clicked.connect(self.open_remote_connect_requested)
+        self.settings_grid_layout.addWidget(self.btn_set_remote, 1, 0, 1, 5)
 
         self.sidebar_layout.addWidget(self.settings_cards_container)
 

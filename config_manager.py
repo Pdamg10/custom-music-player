@@ -95,6 +95,11 @@ DEFAULT_CONFIG = {
     "recent_tracks": [],
     "library_sort_order": "recent",
     "library_view_mode": "grid",
+    "remote_enabled": True,
+    "remote_port": 8765,
+    "remote_device_name": "",
+    "remote_server_id": "",
+    "remote_paired_devices": {},
     "personalization": {
         "normal": deepcopy(DEFAULT_PERSONALIZATION),
         "compact": deepcopy(DEFAULT_PERSONALIZATION),

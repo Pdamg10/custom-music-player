@@ -115,6 +115,10 @@ def _show_menu(player: QWidget, button: QPushButton) -> None:
     link_action.setToolTip("Transmitir online o descargar música")
     link_action.triggered.connect(lambda: getattr(player, "open_add_link_dialog", lambda: None)())
 
+    remote_action = menu.addAction("📱  Conectar Teléfono")
+    remote_action.setToolTip("Conectar con reproductor.tlfno (QR, PIN y Wi-Fi)")
+    remote_action.triggered.connect(lambda: getattr(player, "open_remote_connect_dialog", lambda: None)())
+
     menu.addSeparator()
     action = menu.addAction("⚙  Personalización")
     action.triggered.connect(lambda: _open_personalization(player))

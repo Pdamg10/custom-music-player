@@ -65,6 +65,7 @@ class AudioEngine(QObject):
         self.scanner_thread: Optional[LibraryScannerThread] = None
         self._last_pos_sec: int = -1
         self._playback_logged: bool = False
+        self.remote_output_interceptor: Optional[Any] = None
 
         self.player.positionChanged.connect(self._on_position_changed)
         self.player.durationChanged.connect(self._on_duration_changed)
@@ -306,6 +307,8 @@ class AudioEngine(QObject):
 
     @pyqtSlot()
     def play_pause(self) -> None:
+        if callable(self.remote_output_interceptor) and self.remote_output_interceptor("play_pause", {}):
+            return
         if not self.playlist:
             music_folder = self.config.get("music_folder", "")
             if music_folder:
@@ -334,6 +337,8 @@ class AudioEngine(QObject):
 
     @pyqtSlot()
     def next(self) -> None:
+        if callable(self.remote_output_interceptor) and self.remote_output_interceptor("next", {}):
+            return
         if not self.playlist:
             return
 
@@ -352,6 +357,8 @@ class AudioEngine(QObject):
 
     @pyqtSlot()
     def previous(self) -> None:
+        if callable(self.remote_output_interceptor) and self.remote_output_interceptor("previous", {}):
+            return
         if not self.playlist:
             return
 
@@ -380,6 +387,11 @@ class AudioEngine(QObject):
                 remaining = [i for i in range(len(self.playlist)) if i != index]
                 random.shuffle(remaining)
                 self.shuffled_indices = [index] + remaining
+            if callable(self.remote_output_interceptor) and self.remote_output_interceptor("play_index", {"index": index}):
+                self.config.set("current_index", index)
+                self.current_metadata = dict(self.playlist[index])
+                self.metadata_changed.emit(self.current_metadata)
+                return
             self._load_track(index, auto_play=True)
 
     @pyqtSlot(str)
@@ -447,12 +459,16 @@ class AudioEngine(QObject):
 
     @pyqtSlot(int)
     def set_position(self, target_sec: int) -> None:
+        if callable(self.remote_output_interceptor) and self.remote_output_interceptor("seek", {"position_ms": max(0, target_sec * 1000)}):
+            return
         self._last_pos_sec = -1
         self.player.setPosition(max(0, target_sec * 1000))
 
     @pyqtSlot(int)
     def seek_relative(self, offset_sec: int) -> None:
         """Avanza o retrocede de forma relativa en la pista actual (segundos)."""
+        if callable(self.remote_output_interceptor) and self.remote_output_interceptor("seek_relative", {"offset_sec": offset_sec}):
+            return
         current_ms = self.player.position()
         target_ms = max(0, min(self.player.duration(), current_ms + offset_sec * 1000))
         self._last_pos_sec = -1

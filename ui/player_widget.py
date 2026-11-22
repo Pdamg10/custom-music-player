@@ -2101,6 +2101,7 @@ class FloatingMusicPlayer(QWidget):
         self.expanded_page.change_background_requested.connect(self.container.next_background)
         self.expanded_page.toggle_art_mode_requested.connect(self._toggle_art_mode)
         self.expanded_page.open_add_link_requested.connect(self.open_add_link_dialog)
+        self.expanded_page.open_remote_connect_requested.connect(self.open_remote_connect_dialog)
         if hasattr(self.mpris, "playback_recorded") and hasattr(self.expanded_page, "music_home_view"):
             self.mpris.playback_recorded.connect(self.expanded_page.music_home_view.on_playback_recorded)
         self.stacked.addWidget(self.expanded_page)
@@ -2403,6 +2404,27 @@ class FloatingMusicPlayer(QWidget):
     def _on_expanded_play_track(self, index: int) -> None:
         if hasattr(self.mpris, "play_index"):
             self.mpris.play_index(index)
+
+    def open_remote_connect_dialog(self) -> None:
+        """Abre el diálogo estilo Spotify Connect para vincular el teléfono por QR, PIN o Wi-Fi."""
+        from ui.remote_connect_dialog import RemoteConnectDialog
+        srv = getattr(self, "remote_server", None)
+        if srv is None:
+            try:
+                from remote_server import RemoteConnectServer
+                srv = RemoteConnectServer(audio_engine=self.mpris, config=self.config, window=self)
+                self.remote_server = srv
+                srv.start()
+            except Exception as e:
+                print(f"[FloatingMusicPlayer] No se pudo iniciar RemoteConnectServer: {e}")
+                return
+        dlg = RemoteConnectDialog(
+            remote_server=srv,
+            accent_color=self.accent_color,
+            font_family=getattr(self, "font_family", "Sans Serif"),
+            parent=self,
+        )
+        dlg.exec()
 
     def open_add_link_dialog(self) -> None:
         """Abre el diálogo para agregar/reproducir música desde YouTube o Spotify (Online / Offline)."""
