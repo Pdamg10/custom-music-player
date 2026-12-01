@@ -82,6 +82,7 @@ def main():
     else:
         from mpris_server import MPRISServer
         media_server = MPRISServer(audio_engine=audio_engine, window=player_widget)
+    player_widget.media_server = media_server
 
     # Servidor Remoto tipo Spotify Connect (HTTP + WebSocket + mDNS + UDP LAN)
     remote_server = None

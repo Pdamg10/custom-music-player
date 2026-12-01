@@ -224,6 +224,13 @@ def _install_for_normal(player: QWidget) -> bool:
 def _install_for_compact(player: QWidget) -> bool:
     compact_page = getattr(player, "compact_page", None)
     container = compact_page or player
+    existing_btn = getattr(player, "btn_comp_menu", None) or getattr(player, "btn_comp_unified_menu", None) or container.findChild(
+        QPushButton, "btn_comp_unified_menu"
+    )
+    if existing_btn is not None:
+        player.btn_comp_unified_menu = existing_btn
+        return True
+
     controls = [
         getattr(player, name, None) or container.findChild(QPushButton, name)
         for name in COMP_BUTTON_NAMES
@@ -233,16 +240,6 @@ def _install_for_compact(player: QWidget) -> bool:
         return False
 
     is_compact = (getattr(player, "view_mode", "normal") == "compact")
-
-    existing_btn = getattr(player, "btn_comp_unified_menu", None) or container.findChild(
-        QPushButton, "btn_comp_unified_menu"
-    )
-    if existing_btn is not None:
-        for button in controls:
-            button.hide()
-        existing_btn.setVisible(is_compact)
-        return True
-
     layout, index = _find_direct_layout_of(controls[0])
     if layout is None:
         return False

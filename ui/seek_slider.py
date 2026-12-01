@@ -1,6 +1,5 @@
-import time
 from typing import Optional
-from PyQt6.QtCore import Qt, pyqtSignal
+from PyQt6.QtCore import Qt
 from PyQt6.QtGui import QMouseEvent, QWheelEvent, QKeyEvent
 from PyQt6.QtWidgets import QSlider, QStyle, QStyleOptionSlider, QWidget
 

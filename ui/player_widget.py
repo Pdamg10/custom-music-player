@@ -1,15 +1,13 @@
 import os
 import random
-import sys
 import time
-import urllib.parse
 from typing import Optional, Any, List
 from PyQt6.QtCore import Qt, QSize, QPoint, QRect, pyqtSlot, QUrl, QTimer, QRectF, QFileSystemWatcher, pyqtSignal, QEvent, QStandardPaths
-from PyQt6.QtGui import QFont, QPixmap, QAction, QShortcut, QKeySequence, QIcon, QPainter, QColor, QPainterPath, QPen, QBrush, QLinearGradient
+from PyQt6.QtGui import QFont, QPixmap, QAction, QIcon, QPainter, QColor, QPainterPath, QPen, QBrush, QLinearGradient
 from PyQt6.QtWidgets import (
     QWidget, QLabel, QPushButton, QHBoxLayout, QVBoxLayout,
-    QApplication, QSlider, QStackedWidget, QMenu,
-    QSystemTrayIcon, QFileDialog, QColorDialog,
+    QApplication, QStackedWidget, QMenu,
+    QSystemTrayIcon, QFileDialog,
     QLineEdit, QTextEdit, QPlainTextEdit
 )
 from PyQt6.QtNetwork import QNetworkAccessManager, QNetworkRequest, QNetworkReply
@@ -30,7 +28,7 @@ from ui.image_cache import (
 )
 from ui.y2k_volume_slider import Y2KVolumeSlider
 from ui.seek_slider import SeekSlider
-from ui.icon_manager import get_tinted_icon, set_button_icon, get_volume_icon_name
+from ui.icon_manager import set_button_icon, get_volume_icon_name
 from audio_engine import AudioEngine
 from config_manager import ConfigManager
 
@@ -968,10 +966,6 @@ class BackgroundContainer(QWidget):
         self.fade_timer.start()
         self.image_changed.emit(next_path)
 
-    def set_aspect_mode(self, mode: str) -> None:
-        self.aspect_mode = mode
-        self.update()
-
     def set_custom_image(self, image_path: str) -> bool:
         if not image_path or not os.path.exists(image_path):
             return False
@@ -1026,9 +1020,6 @@ class BackgroundContainer(QWidget):
         self.image_changed.emit(image_path)
         return True
 
-    def set_background_image(self, image_path: str) -> bool:
-        return self.set_custom_image(image_path)
-
     def set_folder_path(self, folder_path: str, active_image_path: Optional[str] = None) -> bool:
         if not os.path.exists(folder_path) or not os.path.isdir(folder_path):
             return False
@@ -1054,9 +1045,6 @@ class BackgroundContainer(QWidget):
         self.update()
         return True
 
-    def set_background_folder(self, folder_path: str, active_image_path: Optional[str] = None) -> bool:
-        return self.set_folder_path(folder_path, active_image_path=active_image_path)
-
     def set_slideshow_enabled(self, enabled: bool) -> bool:
         """Activa o desactiva el slideshow y gestiona el ciclo de vida del timer sin duplicarlo."""
         self.slideshow_enabled = bool(enabled)
@@ -1064,28 +1052,13 @@ class BackgroundContainer(QWidget):
             if hasattr(self, 'slideshow_timer') and self.slideshow_timer.isActive():
                 self.slideshow_timer.stop()
             return False
-        
+
         # Si se activó y hay al menos 2 imágenes, encender el temporizador
         if len(self.images_list) > 1:
             if hasattr(self, 'slideshow_timer') and not self.slideshow_timer.isActive():
                 self.slideshow_timer.start(self.interval_sec * 1000)
             return True
         return False
-
-    def toggle_slideshow(self, enable: Optional[bool] = None) -> bool:
-        if enable is None:
-            self.slideshow_enabled = not self.slideshow_enabled
-        else:
-            self.slideshow_enabled = bool(enable)
-
-        if self.slideshow_enabled and len(self.images_list) > 1:
-            if not self.slideshow_timer.isActive():
-                self.slideshow_timer.start(self.interval_sec * 1000)
-        else:
-            if self.slideshow_timer.isActive():
-                self.slideshow_timer.stop()
-
-        return self.slideshow_enabled
 
     def _update_transition(self) -> None:
         self.fade_progress += 0.04  # Transición en ~500ms
@@ -1268,6 +1241,19 @@ class FloatingMusicPlayer(QWidget):
         self.brand_name: str = p_cfg.get("brand_name", "RED WORLD")
         self._handling_mode_change: bool = False
         self._current_applied_font: Optional[str] = None
+        self._pending_art_url: str = ""
+        self._art_modes_dirty: set = set()
+        self._pending_recent_meta: Optional[dict] = None
+
+        self._track_art_timer = QTimer(self)
+        self._track_art_timer.setSingleShot(True)
+        self._track_art_timer.setInterval(16)
+        self._track_art_timer.timeout.connect(self._flush_pending_album_art)
+
+        self._recent_save_timer = QTimer(self)
+        self._recent_save_timer.setSingleShot(True)
+        self._recent_save_timer.setInterval(800)
+        self._recent_save_timer.timeout.connect(self._flush_pending_recent_track)
 
         self.net_manager = QNetworkAccessManager(self)
         self.net_manager.finished.connect(self._on_art_download_finished)
@@ -1276,7 +1262,6 @@ class FloatingMusicPlayer(QWidget):
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         QApplication.instance().installEventFilter(self)
         self.connect_signals()
-        self.setup_shortcuts()
         self.setup_tray_icon()
         self.apply_mode()
         self.apply_mode_personalization(self.view_mode)
@@ -1286,7 +1271,6 @@ class FloatingMusicPlayer(QWidget):
             self.expanded_page.update_config_settings(self.config.get_personalization("expanded"))
 
         # Sincronización inicial del estado MPRIS con la UI tras conectar las señales
-        from ui.styles import MAIN_STYLE, get_main_style, _build_qlineargradient
         self.mpris.refresh()
 
     def _clear_programmatic_move(self) -> None:
@@ -1398,6 +1382,12 @@ class FloatingMusicPlayer(QWidget):
             self.ekg_bg.set_gradient_colors(colors)
             self.ekg_bg.set_cover_shape(p_cfg.get("cover_shape", "rounded"))
 
+        if hasattr(self, 'btn_minimize') and self.btn_minimize:
+            self.btn_minimize.setStyleSheet(
+                "QPushButton { font-size: 14px; font-weight: bold; border-radius: 13px; border: 1px solid rgba(255, 255, 255, 0.25); background: rgba(25, 28, 44, 0.85); color: #ffffff; padding: 0px; } "
+                "QPushButton:hover { color: #ffffff; background: rgba(255, 255, 255, 0.22); border: 1.5px solid #ffffff; }"
+            )
+
         if hasattr(self, 'btn_close') and self.btn_close:
             self.btn_close.setStyleSheet(
                 f"QPushButton {{ font-size: 14px; font-weight: bold; border-radius: 13px; border: 1px solid rgba(255, 255, 255, 0.25); background: rgba(25, 28, 44, 0.85); color: #ffffff; padding: 0px; }} "
@@ -1490,10 +1480,17 @@ class FloatingMusicPlayer(QWidget):
             self.compact_art_widget.set_accent_color(clean_accent)
             self.compact_art_widget.set_cover_shape(p_cfg.get("cover_shape", "rounded"))
 
-        if hasattr(self, 'btn_comp_collapse') and self.btn_comp_collapse:
-            self.btn_comp_collapse.setStyleSheet(
-                "QPushButton { font-size: 14px; font-weight: bold; border-radius: 13px; border: 1px solid rgba(255, 255, 255, 0.25); background: rgba(25, 28, 44, 0.85); color: #ffffff; padding: 0px; } "
-                "QPushButton:hover { background: rgba(255, 255, 255, 0.20); border: 1.5px solid #ffffff; }"
+        if hasattr(self, 'btn_comp_menu') and self.btn_comp_menu:
+            self.btn_comp_menu.setStyleSheet(
+                "QPushButton { background: rgba(25, 28, 44, 0.85); border: 1px solid rgba(255, 255, 255, 0.25); border-radius: 13px; padding: 0px; } "
+                "QPushButton:hover { background: rgba(255, 255, 255, 0.22); border: 1.5px solid #ffffff; }"
+            )
+            set_button_icon(self.btn_comp_menu, "menu", "#ffffff", 14)
+
+        if hasattr(self, 'btn_comp_minimize') and self.btn_comp_minimize:
+            self.btn_comp_minimize.setStyleSheet(
+                "QPushButton { font-size: 14px; font-weight: bold; border-radius: 13px; padding: 0px; border: 1px solid rgba(255, 255, 255, 0.25); background: rgba(25, 28, 44, 0.85); color: #ffffff; } "
+                "QPushButton:hover { color: #ffffff; background: rgba(255, 255, 255, 0.22); border: 1.5px solid #ffffff; }"
             )
 
         if hasattr(self, 'btn_comp_close') and self.btn_comp_close:
@@ -1596,6 +1593,7 @@ class FloatingMusicPlayer(QWidget):
         brand_str = str(self.brand_name).upper()
         self.badge_label = QLabel(f"🎧 {brand_str}", self.container)
         self.badge_label.setObjectName("BadgeLabel")
+        self.badge_label.setMaximumWidth(178)
         self.badge_label.setFont(QFont("Sans Serif", 9, QFont.Weight.Bold))
         self.badge_label.setStyleSheet("color: #ffffff; background-color: rgba(0, 0, 0, 0.45); padding: 3px 10px; border-radius: 10px; border: 1px solid #ff1744;")
         top_bar_layout.addWidget(self.badge_label)
@@ -1643,6 +1641,17 @@ class FloatingMusicPlayer(QWidget):
         self.btn_norm_settings.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_norm_settings.clicked.connect(self.open_personalization_dialog)
         top_bar_layout.addWidget(self.btn_norm_settings)
+
+        self.btn_minimize = QPushButton("–", self.container)
+        self.btn_minimize.setFixedSize(26, 26)
+        self.btn_minimize.setToolTip("Minimizar")
+        self.btn_minimize.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_minimize.setStyleSheet(
+            "QPushButton { font-size: 14px; font-weight: bold; border-radius: 13px; padding: 0px; border: 1px solid rgba(255, 255, 255, 0.25); background: rgba(25, 28, 44, 0.85); color: #ffffff; } "
+            "QPushButton:hover { color: #ffffff; background: rgba(255, 255, 255, 0.22); border: 1.5px solid #ffffff; }"
+        )
+        self.btn_minimize.clicked.connect(self.minimize_window)
+        top_bar_layout.addWidget(self.btn_minimize)
 
         self.btn_close = QPushButton("×", self.container)
         self.btn_close.setFixedSize(26, 26)
@@ -1881,18 +1890,10 @@ class FloatingMusicPlayer(QWidget):
         compact_right_layout.setContentsMargins(0, 0, 0, 0)
         compact_right_layout.setSpacing(6)
 
-        # A. Fila Superior: [⌄] ... [🔊] [slider volumen] [⋮] [×]
+        # A. Fila Superior: ... [🔊] [slider volumen] [☰] [–] [×]
         compact_top_row = QHBoxLayout()
         compact_top_row.setContentsMargins(0, 0, 0, 0)
         compact_top_row.setSpacing(6)
-
-        self.btn_comp_collapse = QPushButton("⌄", self.compact_page)
-        self.btn_comp_collapse.setFixedSize(26, 26)
-        self.btn_comp_collapse.setToolTip("Volver al Modo Pequeño (Ctrl+C / F11)")
-        self.btn_comp_collapse.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_comp_collapse.setStyleSheet("QPushButton { font-size: 16px; font-weight: bold; border: none; background: transparent; color: rgba(255, 255, 255, 0.70); } QPushButton:hover { color: #ffffff; }")
-        self.btn_comp_collapse.clicked.connect(lambda: self.set_view_mode("normal"))
-        compact_top_row.addWidget(self.btn_comp_collapse)
 
         compact_top_row.addStretch()
 
@@ -1920,12 +1921,26 @@ class FloatingMusicPlayer(QWidget):
         self.btn_comp_menu = QPushButton("", self.compact_page)
         self.btn_comp_menu.setObjectName("btn_comp_unified_menu")
         self.btn_comp_menu.setFixedSize(26, 26)
-        self.btn_comp_menu.setToolTip("Menú y opciones")
+        self.btn_comp_menu.setToolTip("Modos y personalización")
         self.btn_comp_menu.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_comp_menu.setStyleSheet("QPushButton { border: none; background: transparent; }")
-        self.btn_comp_menu.clicked.connect(self.open_personalization_dialog)
-        set_button_icon(self.btn_comp_menu, "menu", "rgba(255, 255, 255, 0.70)", 16)
+        self.btn_comp_menu.setStyleSheet(
+            "QPushButton { background: rgba(25, 28, 44, 0.85); border: 1px solid rgba(255, 255, 255, 0.25); border-radius: 13px; padding: 0px; } "
+            "QPushButton:hover { background: rgba(255, 255, 255, 0.22); border: 1.5px solid #ffffff; }"
+        )
+        self.btn_comp_menu.clicked.connect(self._open_compact_unified_menu)
+        set_button_icon(self.btn_comp_menu, "menu", "#ffffff", 14)
         compact_top_row.addWidget(self.btn_comp_menu)
+
+        self.btn_comp_minimize = QPushButton("–", self.compact_page)
+        self.btn_comp_minimize.setFixedSize(26, 26)
+        self.btn_comp_minimize.setToolTip("Minimizar")
+        self.btn_comp_minimize.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_comp_minimize.setStyleSheet(
+            "QPushButton { font-size: 14px; font-weight: bold; border-radius: 13px; padding: 0px; border: 1px solid rgba(255, 255, 255, 0.25); background: rgba(25, 28, 44, 0.85); color: #ffffff; } "
+            "QPushButton:hover { color: #ffffff; background: rgba(255, 255, 255, 0.22); border: 1.5px solid #ffffff; }"
+        )
+        self.btn_comp_minimize.clicked.connect(self.minimize_window)
+        compact_top_row.addWidget(self.btn_comp_minimize)
 
         self.btn_comp_close = QPushButton("×", self.compact_page)
         self.btn_comp_close.setFixedSize(26, 26)
@@ -2102,6 +2117,7 @@ class FloatingMusicPlayer(QWidget):
         self.expanded_page.toggle_art_mode_requested.connect(self._toggle_art_mode)
         self.expanded_page.open_add_link_requested.connect(self.open_add_link_dialog)
         self.expanded_page.open_remote_connect_requested.connect(self.open_remote_connect_dialog)
+        self.expanded_page.minimize_requested.connect(self.minimize_window)
         if hasattr(self.mpris, "playback_recorded") and hasattr(self.expanded_page, "music_home_view"):
             self.mpris.playback_recorded.connect(self.expanded_page.music_home_view.on_playback_recorded)
         self.stacked.addWidget(self.expanded_page)
@@ -2126,6 +2142,7 @@ class FloatingMusicPlayer(QWidget):
             top_widgets = [
                 getattr(self, 'badge_label', None),
                 getattr(self, 'btn_norm_queue', None),
+                getattr(self, 'btn_minimize', None),
                 getattr(self, 'btn_close', None),
                 getattr(self, 'btn_norm_unified_menu', None),
                 getattr(self, 'btn_norm_mode_small', None),
@@ -2139,7 +2156,13 @@ class FloatingMusicPlayer(QWidget):
                         w.setVisible(False)
                     else:
                         if has_unified:
-                            w.setVisible(w in (getattr(self, 'badge_label', None), getattr(self, 'btn_norm_queue', None), getattr(self, 'btn_close', None), getattr(self, 'btn_norm_unified_menu', None)))
+                            w.setVisible(w in (
+                                getattr(self, 'badge_label', None),
+                                getattr(self, 'btn_norm_queue', None),
+                                getattr(self, 'btn_minimize', None),
+                                getattr(self, 'btn_close', None),
+                                getattr(self, 'btn_norm_unified_menu', None),
+                            ))
                         else:
                             w.setVisible(True)
 
@@ -2199,6 +2222,9 @@ class FloatingMusicPlayer(QWidget):
                 self._apply_floating_geometry()
 
             self._update_mode_buttons_styles()
+            if self.view_mode in getattr(self, '_art_modes_dirty', set()):
+                self._art_modes_dirty.discard(self.view_mode)
+                self.load_album_art(getattr(self, 'current_art_url', '') or '')
         finally:
             self._in_apply_mode = False
 
@@ -2290,6 +2316,12 @@ class FloatingMusicPlayer(QWidget):
                 padding="0 4px"
             ))
 
+        if hasattr(self, 'btn_minimize') and self.btn_minimize:
+            self.btn_minimize.setStyleSheet(
+                "QPushButton { font-size: 13px; font-weight: bold; border-radius: 13px; border: 1px solid rgba(255, 255, 255, 0.22); background: rgba(25, 28, 44, 0.80); color: #ffffff; } "
+                "QPushButton:hover { color: #ffffff; background: rgba(255, 255, 255, 0.22); border: 1.5px solid #ffffff; }"
+            )
+
         if hasattr(self, 'btn_close') and self.btn_close:
             self.btn_close.setStyleSheet(
                 f"QPushButton {{ font-size: 13px; font-weight: bold; border-radius: 13px; border: 1px solid rgba(255, 255, 255, 0.15); background: rgba(25, 28, 44, 0.75); color: {norm_accent}; }} "
@@ -2330,6 +2362,12 @@ class FloatingMusicPlayer(QWidget):
                 font_size=11,
                 padding="0 4px"
             ))
+
+        if hasattr(self, 'btn_comp_minimize') and self.btn_comp_minimize:
+            self.btn_comp_minimize.setStyleSheet(
+                "QPushButton { font-size: 13px; font-weight: bold; border-radius: 13px; border: 1px solid rgba(255, 255, 255, 0.22); background: rgba(25, 28, 44, 0.80); color: #ffffff; } "
+                "QPushButton:hover { color: #ffffff; background: rgba(255, 255, 255, 0.22); border: 1.5px solid #ffffff; }"
+            )
 
         if hasattr(self, 'btn_comp_close') and self.btn_comp_close:
             self.btn_comp_close.setStyleSheet(
@@ -2394,9 +2432,6 @@ class FloatingMusicPlayer(QWidget):
 
     def toggle_compact_mode(self):
         self.set_view_mode("normal" if self.view_mode == "compact" else "compact")
-
-    def toggle_expanded_mode(self):
-        self.set_view_mode("normal" if self.view_mode == "expanded" else "expanded")
 
     def toggle_normal_mode(self):
         self.set_view_mode("normal")
@@ -2620,25 +2655,6 @@ class FloatingMusicPlayer(QWidget):
             self.container.update()
         self.update()
 
-    def open_gradient_theme_dialog(self) -> None:
-        self.open_personalization_dialog()
-
-    def _on_theme_dialog_changed(self, mode: str, manual_colors: list, solid_accent: str) -> None:
-        self.theme_mode = mode
-        self.manual_gradient_colors = manual_colors
-        self.accent_color = solid_accent
-
-        self.config.set_personalization(self.view_mode, "theme_mode", mode)
-        self.config.set_personalization(self.view_mode, "manual_gradient_colors", manual_colors)
-        self.config.set_personalization(self.view_mode, "accent_color", solid_accent)
-
-        self._update_gradient_theme()
-
-    def _update_gradient_theme(self) -> None:
-        colors = self._get_current_gradient_colors()
-        self.container.set_gradient_colors(colors, theme_mode=self.theme_mode)
-        self._set_theme_color(self.accent_color, save_to_img=False)
-
     def _toggle_art_mode(self) -> None:
         p_cfg = self.config.get_personalization(self.view_mode)
         current = p_cfg.get("inner_art_mode", "auto")
@@ -2654,7 +2670,7 @@ class FloatingMusicPlayer(QWidget):
         self.load_album_art(getattr(self, 'current_art_url', None))
 
     def set_window_flags(self):
-        flags = Qt.WindowType.Window | Qt.WindowType.FramelessWindowHint | Qt.WindowType.CustomizeWindowHint
+        flags = Qt.WindowType.Window | Qt.WindowType.FramelessWindowHint
         if self.stays_on_top:
             flags |= Qt.WindowType.WindowStaysOnTopHint
 
@@ -2673,7 +2689,7 @@ class FloatingMusicPlayer(QWidget):
             if not getattr(self, '_handling_mode_change', False) and self.view_mode != "expanded":
                 if self.isMaximized() or self.isFullScreen():
                     QTimer.singleShot(0, self._restore_floating_mode)
-                else:
+                elif not self.isMinimized():
                     self._apply_floating_geometry()
             if self.isMinimized():
                 # Pausar todos los reproductores de video mientras la ventana esté minimizada para ahorrar CPU y RAM
@@ -2754,84 +2770,27 @@ class FloatingMusicPlayer(QWidget):
         if hasattr(self, 'expanded_page') and self.expanded_page:
             self.expanded_page.update_playlist_ui(playlist, getattr(self.mpris, 'current_index', 0))
 
-    def setup_shortcuts(self) -> None:
-        """Configura atajos de teclado completos soportando tanto teclas Fn/Multimedia como F5-F8."""
-        def _reg(key_seq, callback):
-            sc = QShortcut(key_seq, self)
-            sc.setContext(Qt.ShortcutContext.ApplicationShortcut)
-            sc.activated.connect(callback)
-            return sc
-
-        # 1. Visibilidad y Modos de Ventana
-        _reg(QKeySequence("Ctrl+H"), self.toggle_visibility)
-        _reg(QKeySequence("F12"), self.toggle_visibility)
-        _reg(QKeySequence("Esc"), self.hide)
-        _reg(QKeySequence("Ctrl+C"), self.cycle_view_mode)
-        _reg(QKeySequence("F11"), self.cycle_view_mode)
-
-        # 2. Controles de Reproducción (Play / Pause / Stop)
-        for key in (
-            QKeySequence("F7"),
-            QKeySequence("Media Play"),
-            QKeySequence("Media Pause"),
-            QKeySequence("Media Toggle Play Pause"),
-            QKeySequence(Qt.Key.Key_MediaPlay),
-            QKeySequence(Qt.Key.Key_MediaPause),
-            QKeySequence(Qt.Key.Key_MediaTogglePlayPause),
-        ):
-            _reg(key, self.mpris.play_pause)
-
-        for key in (
-            QKeySequence("F8"),
-            QKeySequence("Media Next"),
-            QKeySequence(Qt.Key.Key_MediaNext),
-        ):
-            _reg(key, self.mpris.next)
-
-        for key in (
-            QKeySequence("F6"),
-            QKeySequence("Media Previous"),
-            QKeySequence(Qt.Key.Key_MediaPrevious),
-        ):
-            _reg(key, self.mpris.previous)
-
-        for key in (
-            QKeySequence("F5"),
-            QKeySequence("Media Stop"),
-            QKeySequence(Qt.Key.Key_MediaStop),
-        ):
-            _reg(key, self.mpris.stop)
-
-        for key in (
-            QKeySequence("Volume Up"),
-            QKeySequence(Qt.Key.Key_VolumeUp),
-        ):
-            _reg(key, lambda: self._adjust_volume(0.05))
-
-        for key in (
-            QKeySequence("F10"),
-            QKeySequence("Volume Down"),
-            QKeySequence(Qt.Key.Key_VolumeDown),
-        ):
-            _reg(key, lambda: self._adjust_volume(-0.05))
-
-        for key in (
-            QKeySequence("F9"),
-            QKeySequence("Volume Mute"),
-            QKeySequence(Qt.Key.Key_VolumeMute),
-        ):
-            _reg(key, self._toggle_mute)
-
-        # 3. Control local con la barra espaciadora
-        _reg(QKeySequence("Space"), self.mpris.play_pause)
-
-        # 4. Atajos con modificador Ctrl
-        _reg(QKeySequence("Ctrl+Right"), lambda: self._seek_relative(5))
-        _reg(QKeySequence("Ctrl+Left"), lambda: self._seek_relative(-5))
-        _reg(QKeySequence("Ctrl+F"), self.toggle_favorite)
-        _reg(QKeySequence("Ctrl+B"), self.container.next_background)
-        _reg(QKeySequence("Ctrl+T"), self.toggle_always_on_top)
-        _reg(QKeySequence("Ctrl+O"), self._choose_music_folder)
+    def _dispatch_qt_media_action(self, action: str) -> None:
+        """Despacha teclas multimedia estándar detectadas por Qt, deduplicando contra MPRIS2/SMTC."""
+        if hasattr(self.mpris, "dispatch_media_action"):
+            self.mpris.dispatch_media_action(action, "qt")
+            return
+        fallback = {
+            "play": "play",
+            "pause": "pause",
+            "play_pause": "play_pause",
+            "stop": "stop",
+            "next": "next",
+            "previous": "previous",
+            "cycle_loop": "cycle_loop_status",
+            "toggle_shuffle": "toggle_shuffle",
+        }.get(action)
+        if fallback and hasattr(self.mpris, fallback):
+            getattr(self.mpris, fallback)()
+        elif action == "fast_forward":
+            self._seek_relative(5)
+        elif action == "rewind":
+            self._seek_relative(-5)
 
     def _seek_relative(self, offset_sec: int) -> None:
         """Avanza o retrocede de forma relativa en la pista actual."""
@@ -2842,131 +2801,115 @@ class FloatingMusicPlayer(QWidget):
             target_ms = max(0, min(self.mpris.player.duration(), current_ms + offset_sec * 1000))
             self.mpris.player.setPosition(target_ms)
 
-    def _restart_track(self) -> None:
-        """Reinicia la reproducción de la canción actual desde el inicio."""
-        if hasattr(self.mpris, 'set_position'):
-            self.mpris.set_position(0)
-        elif hasattr(self.mpris, 'player'):
-            self.mpris.player.setPosition(0)
-
-    def keyPressEvent(self, event: Any) -> None:
-        """Captura pulsaciones de tecla directas sobre el widget principal."""
-        if not self._handle_key_action(event):
-            super().keyPressEvent(event)
-
     def eventFilter(self, watched: Any, event: Any) -> bool:
-        """Filtro de eventos a nivel de aplicación para capturar teclas multimedia y atajos."""
+        """Punto único de captura a nivel de aplicación para teclas multimedia estándar y atajos locales."""
         if event and event.type() == QEvent.Type.KeyPress:
             if self._handle_key_action(event):
                 return True
         return super().eventFilter(watched, event)
 
     def _handle_key_action(self, event: Any) -> bool:
-        """Procesa teclas multimedia de hardware (Fn+F5..F8 / F5-F8) y combinaciones Ctrl seguras."""
+        """
+        Procesa automáticamente las teclas multimedia estándar emitidas por el SO/hardware
+        (sin mapeos manuales F5-F12 ni intercepción de las teclas de volumen del dispositivo)
+        y atajos locales seguros cuando no hay un diálogo modal ni entrada de texto activa.
+        """
         if not event:
             return False
 
         key = event.key()
         modifiers = event.modifiers()
+
+        # 1. Teclas Multimedia Estándar de Hardware / SO (detección automática como respaldo de MPRIS2/SMTC).
+        # Las teclas físicas de volumen (VolumeUp/VolumeDown/VolumeMute) NO se interceptan aquí:
+        # se dejan libres para el mezclador nativo del sistema operativo / dispositivo.
+        if key in (
+            Qt.Key.Key_MediaPlay,
+            Qt.Key.Key_MediaTogglePlayPause,
+            getattr(Qt.Key, 'Key_AudioPlay', -1),
+        ):
+            self._dispatch_qt_media_action("play_pause")
+            return True
+        elif key in (
+            Qt.Key.Key_MediaPause,
+            getattr(Qt.Key, 'Key_AudioPause', -1),
+        ):
+            self._dispatch_qt_media_action("pause")
+            return True
+        elif key in (
+            Qt.Key.Key_MediaNext,
+            getattr(Qt.Key, 'Key_AudioNext', -1),
+        ):
+            self._dispatch_qt_media_action("next")
+            return True
+        elif key in (
+            Qt.Key.Key_MediaPrevious,
+            getattr(Qt.Key, 'Key_AudioPrev', -1),
+            getattr(Qt.Key, 'Key_MediaLast', -1),
+        ):
+            self._dispatch_qt_media_action("previous")
+            return True
+        elif key in (
+            Qt.Key.Key_MediaStop,
+            getattr(Qt.Key, 'Key_AudioStop', -1),
+        ):
+            self._dispatch_qt_media_action("stop")
+            return True
+        elif key == getattr(Qt.Key, 'Key_AudioForward', -1):
+            self._dispatch_qt_media_action("fast_forward")
+            return True
+        elif key == getattr(Qt.Key, 'Key_AudioRewind', -1):
+            self._dispatch_qt_media_action("rewind")
+            return True
+        elif key == getattr(Qt.Key, 'Key_AudioRepeat', -1):
+            self._dispatch_qt_media_action("cycle_loop")
+            return True
+        elif key == getattr(Qt.Key, 'Key_AudioRandomPlay', -1):
+            self._dispatch_qt_media_action("toggle_shuffle")
+            return True
+        elif key == getattr(Qt.Key, 'Key_LaunchMedia', -1):
+            self.bring_to_front()
+            return True
+
+        # No interferir con diálogos modales abiertos (añadir link, personalización, selector de archivos, etc.)
+        if QApplication.activeModalWidget() is not None:
+            return False
+
         focused = QApplication.focusWidget()
         is_text = isinstance(focused, (QLineEdit, QTextEdit, QPlainTextEdit))
 
-        # 1. Teclas Multimedia de Hardware & F5-F8 (Fn+F5..F8)
-        if key in (
-            Qt.Key.Key_MediaPlay, Qt.Key.Key_MediaPause, Qt.Key.Key_MediaTogglePlayPause,
-            getattr(Qt.Key, 'Key_AudioPlay', -1), getattr(Qt.Key, 'Key_AudioPause', -1),
-            Qt.Key.Key_F7
-        ):
-            self.mpris.play_pause()
-            return True
-        elif key in (
-            Qt.Key.Key_MediaNext, getattr(Qt.Key, 'Key_AudioNext', -1), getattr(Qt.Key, 'Key_AudioForward', -1),
-            Qt.Key.Key_F8
-        ):
-            self.mpris.next()
-            return True
-        elif key in (
-            Qt.Key.Key_MediaPrevious, getattr(Qt.Key, 'Key_AudioPrev', -1),
-            getattr(Qt.Key, 'Key_AudioRewind', -1), getattr(Qt.Key, 'Key_MediaLast', -1),
-            Qt.Key.Key_F6
-        ):
-            self.mpris.previous()
-            return True
-        elif key in (
-            Qt.Key.Key_MediaStop, getattr(Qt.Key, 'Key_AudioStop', -1),
-            Qt.Key.Key_F5
-        ):
-            self.mpris.stop()
-            return True
-        elif key in (
-            Qt.Key.Key_VolumeUp, getattr(Qt.Key, 'Key_AudioRaiseVolume', -1), getattr(Qt.Key, 'Key_MicVolumeUp', -1)
-        ):
-            self._adjust_volume(0.05)
-            return True
-        elif key in (
-            Qt.Key.Key_VolumeDown, getattr(Qt.Key, 'Key_AudioLowerVolume', -1), getattr(Qt.Key, 'Key_MicVolumeDown', -1),
-            Qt.Key.Key_F10
-        ):
-            self._adjust_volume(-0.05)
-            return True
-        elif key in (
-            Qt.Key.Key_VolumeMute, getattr(Qt.Key, 'Key_AudioMute', -1),
-            Qt.Key.Key_F9
-        ):
-            self._toggle_mute()
-            return True
-        elif key == getattr(Qt.Key, 'Key_AudioRepeat', -1):
-            if hasattr(self.mpris, 'cycle_loop_status'):
-                self.mpris.cycle_loop_status()
-            return True
-        elif key == getattr(Qt.Key, 'Key_AudioRandomPlay', -1):
-            if hasattr(self.mpris, 'toggle_shuffle'):
-                self.mpris.toggle_shuffle()
-            return True
-        elif key == getattr(Qt.Key, 'Key_LaunchMedia', -1):
-            self.show()
-            self.raise_()
-            self.activateWindow()
-            return True
-        elif key == Qt.Key.Key_F11:
-            self.cycle_view_mode()
-            return True
-        elif key == Qt.Key.Key_F12:
-            self.toggle_visibility()
-            return True
-
-        # 2. Atajos con modificador Ctrl (No interfieren con juegos ni con escritura normal)
+        # 2. Atajos internos con modificador Ctrl (solo cuando la app tiene el foco y sin romper edición de texto)
         if modifiers & Qt.KeyboardModifier.ControlModifier:
-            if key == Qt.Key.Key_F:
+            if key == Qt.Key.Key_F and not is_text:
                 self.toggle_favorite()
                 return True
-            elif key == Qt.Key.Key_B:
+            elif key == Qt.Key.Key_B and not is_text:
                 self.container.next_background()
                 return True
-            elif key == Qt.Key.Key_T:
+            elif key == Qt.Key.Key_T and not is_text:
                 self.toggle_always_on_top()
                 return True
             elif key == Qt.Key.Key_O:
                 self._choose_music_folder()
                 return True
-            elif key in (Qt.Key.Key_L, Qt.Key.Key_U):
+            elif key in (Qt.Key.Key_L, Qt.Key.Key_U) and not is_text:
                 self.open_add_link_dialog()
                 return True
             elif key == Qt.Key.Key_H:
                 self.toggle_visibility()
                 return True
-            elif key == Qt.Key.Key_Right:
+            elif key == Qt.Key.Key_Right and not is_text:
                 self._seek_relative(5)
                 return True
-            elif key == Qt.Key.Key_Left:
+            elif key == Qt.Key.Key_Left and not is_text:
                 self._seek_relative(-5)
                 return True
-            elif key == Qt.Key.Key_C and not (is_text and getattr(focused, 'hasSelectedText', lambda: False)()):
+            elif key == Qt.Key.Key_C and not is_text:
                 self.cycle_view_mode()
                 return True
 
-        # 3. Teclas locales cuando la ventana del reproductor está enfocada (y no en campo de texto)
-        if not is_text and self.isActiveWindow():
+        # 3. Teclas locales cuando la ventana del reproductor está enfocada y no en campo de texto
+        if not is_text and self.isActiveWindow() and modifiers == Qt.KeyboardModifier.NoModifier:
             if key == Qt.Key.Key_Space:
                 self.mpris.play_pause()
                 return True
@@ -3010,15 +2953,15 @@ class FloatingMusicPlayer(QWidget):
 
         tray_menu.addSeparator()
 
-        play_act = QAction("⏯️ Reproducir / Pausar (Espacio)", self)
+        play_act = QAction("⏯️ Reproducir / Pausar", self)
         play_act.triggered.connect(self.mpris.play_pause)
         tray_menu.addAction(play_act)
 
-        next_act = QAction("⏭️ Pista Siguiente (Flecha Derecha)", self)
+        next_act = QAction("⏭️ Pista Siguiente", self)
         next_act.triggered.connect(self.mpris.next)
         tray_menu.addAction(next_act)
 
-        prev_act = QAction("⏮️ Pista Anterior (Flecha Izquierda)", self)
+        prev_act = QAction("⏮️ Pista Anterior", self)
         prev_act.triggered.connect(self.mpris.previous)
         tray_menu.addAction(prev_act)
 
@@ -3036,28 +2979,34 @@ class FloatingMusicPlayer(QWidget):
         if reason in (QSystemTrayIcon.ActivationReason.Trigger, QSystemTrayIcon.ActivationReason.DoubleClick):
             self.toggle_visibility()
 
-    def toggle_visibility(self) -> None:
-        """Alterna la visibilidad de la ventana flotante."""
-        if self.isVisible():
-            self.hide()
+    def _open_compact_unified_menu(self) -> None:
+        from ui.unified_mode_menu import _show_menu
+        _show_menu(self, self.btn_comp_menu)
+
+    @pyqtSlot()
+    def minimize_window(self) -> None:
+        """Minimiza la ventana a la barra de tareas del sistema operativo."""
+        self.showMinimized()
+
+    @pyqtSlot()
+    def bring_to_front(self) -> None:
+        """Muestra y enfoca la ventana principal (invocado por MPRIS2 Raise y tecla LaunchMedia)."""
+        if self.isMinimized():
+            if self.view_mode == "expanded":
+                self.showMaximized()
+            else:
+                self.showNormal()
         else:
             self.show()
-            self.raise_()
-            self.activateWindow()
+        self.raise_()
+        self.activateWindow()
 
-    def _adjust_volume(self, delta: float) -> None:
-        """Ajusta progresivamente el volumen (+5% / -5%)."""
-        try:
-            if hasattr(self.mpris, 'audio_output') and self.mpris.audio_output:
-                current_vol = float(self.mpris.audio_output.volume())
-            elif hasattr(self, 'slider_volume') and self.slider_volume:
-                current_vol = self.slider_volume.value() / 100.0
-            else:
-                current_vol = 1.0
-        except Exception:
-            current_vol = 1.0
-        new_vol = max(0.0, min(1.0, current_vol + delta))
-        self.mpris.set_volume(new_vol)
+    def toggle_visibility(self) -> None:
+        """Alterna la visibilidad de la ventana flotante."""
+        if self.isVisible() and not self.isMinimized():
+            self.hide()
+        else:
+            self.bring_to_front()
 
     def _toggle_mute(self) -> None:
         if self.slider_volume.value() > 0:
@@ -3116,9 +3065,19 @@ class FloatingMusicPlayer(QWidget):
             set_button_icon(self.btn_comp_volume, icon_name, "rgba(255, 255, 255, 0.70)", 16)
         self.mpris.set_volume(vol)
 
+    def _flush_pending_album_art(self) -> None:
+        self.load_album_art(self._pending_art_url)
+
+    def _flush_pending_recent_track(self) -> None:
+        meta = self._pending_recent_meta
+        self._pending_recent_meta = None
+        if meta:
+            self.config.add_recent_track(meta)
+
     @pyqtSlot(dict)
     def update_metadata(self, metadata: dict):
         if not metadata:
+            self._track_art_timer.stop()
             self.title_label.setText("Sin reproducción")
             self.artist_label.setText("---")
             self.compact_title.setText("Sin reproducción")
@@ -3138,7 +3097,8 @@ class FloatingMusicPlayer(QWidget):
         self.compact_artist.setText(artist)
 
         if title and title != "Sin reproducción":
-            self.config.add_recent_track(metadata)
+            self._pending_recent_meta = metadata
+            self._recent_save_timer.start()
 
         if hasattr(self, 'expanded_page') and self.expanded_page:
             try:
@@ -3161,7 +3121,9 @@ class FloatingMusicPlayer(QWidget):
         if track_art_key != getattr(self, '_last_applied_art_key', None):
             self._last_applied_art_key = track_art_key
             self.current_art_url = art_url
-            self.load_album_art(art_url)
+            self._pending_art_url = art_url
+            self._art_modes_dirty = {"normal", "compact", "expanded"}
+            self._track_art_timer.start()
 
     @pyqtSlot(str)
     def update_status(self, status: str):
@@ -3458,28 +3420,27 @@ class FloatingMusicPlayer(QWidget):
 
     def load_album_art(self, art_url: str):
         meta = getattr(self.mpris, 'current_metadata', {})
+        current_mode = getattr(self, 'view_mode', 'normal')
+        p_active = self.config.get_personalization(current_mode)
 
-        p_norm = self.config.get_personalization("normal")
-        p_comp = self.config.get_personalization("compact")
-        p_exp = self.config.get_personalization("expanded")
+        active_art, _ = resolve_now_playing_art(
+            meta,
+            p_active.get("custom_inner_image", ""),
+            p_active.get("inner_art_mode", "auto"),
+        )
 
-        norm_art, _ = resolve_now_playing_art(meta, p_norm.get("custom_inner_image", ""), p_norm.get("inner_art_mode", "auto"))
-        comp_art, _ = resolve_now_playing_art(meta, p_comp.get("custom_inner_image", ""), p_comp.get("inner_art_mode", "auto"))
-        exp_art, _ = resolve_now_playing_art(meta, p_exp.get("custom_inner_image", ""), p_exp.get("inner_art_mode", "auto"))
-
-        if not norm_art and not comp_art and not exp_art:
+        if not active_art:
             self.set_art_placeholder()
             return
 
-        for a_url in (norm_art, comp_art, exp_art):
-            if a_url and (a_url.startswith("http://") or a_url.startswith("https://")):
-                pix = get_cached_pixmap(a_url, 250, 250)
-                if not pix or pix.isNull():
-                    req = QNetworkRequest(QUrl(a_url))
-                    self.net_manager.get(req)
-                    return
+        if active_art.startswith("http://") or active_art.startswith("https://"):
+            pix = get_cached_pixmap(active_art, 250, 250)
+            if not pix or pix.isNull():
+                req = QNetworkRequest(QUrl(active_art))
+                self.net_manager.get(req)
+                return
 
-        self._apply_resolved_album_arts(norm_art, comp_art, exp_art)
+        self._apply_resolved_album_art_for_mode(current_mode, active_art, p_active)
 
     @pyqtSlot(QNetworkReply)
     def _on_art_download_finished(self, reply: QNetworkReply):
@@ -3495,108 +3456,66 @@ class FloatingMusicPlayer(QWidget):
             self.set_art_placeholder()
         reply.deleteLater()
 
-    def _apply_resolved_album_arts(self, norm_art: str, comp_art: str, exp_art: str):
-        current_mode = getattr(self, 'view_mode', 'normal')
+    def _apply_resolved_album_art_for_mode(self, current_mode: str, active_art: str, p_active: dict) -> None:
+        """Decodifica y aplica la carátula únicamente para el modo activo (los demás se sincronizan al cambiar de vista)."""
+        self._art_modes_dirty = {"normal", "compact", "expanded"} - {current_mode}
 
-        p_norm = self.config.get_personalization("normal")
-        p_comp = self.config.get_personalization("compact")
-        p_exp = self.config.get_personalization("expanded")
-
-        # 1. Modo Normal (self.ekg_bg)
-        if hasattr(self, 'ekg_bg') and self.ekg_bg:
-            self.ekg_bg.set_art_mode(p_norm.get("inner_art_mode", "auto"))
-            self.ekg_bg.set_cover_shape(p_norm.get("cover_shape", "rounded"))
-            if norm_art:
-                pix_norm = get_cached_pixmap(norm_art, 250, 250)
-                if (not pix_norm or pix_norm.isNull()) and is_video_file(norm_art) and os.path.exists(norm_art):
-                    from ui.image_cache import extract_video_thumbnail
-                    thumb = extract_video_thumbnail(norm_art)
-                    if thumb and os.path.exists(thumb):
-                        pix_norm = get_cached_pixmap(thumb, 250, 250)
-                if not pix_norm or pix_norm.isNull():
-                    pix_norm = QPixmap(250, 250)
-                    pix_norm.fill(QColor(20, 20, 30))
-
-                pass_p = norm_art if (not is_video_file(norm_art) or current_mode == "normal") else ""
-                self.ekg_bg.set_album_art(pix_norm, art_path=pass_p)
-                if is_video_file(norm_art) and current_mode != "normal" and hasattr(self.ekg_bg, 'stop_video'):
-                    self.ekg_bg.stop_video()
-            else:
-                self.ekg_bg.set_album_art(None)
-
-        # 2. Modo Compacto (self.compact_art_widget)
-        if hasattr(self, 'compact_art_widget') and self.compact_art_widget:
-            comp_art_mode = p_comp.get("inner_art_mode", "auto")
-            self.compact_art_widget.always_play = (comp_art_mode == "custom_always")
-            self.compact_art_widget.set_cover_shape(p_comp.get("cover_shape", "rounded"))
-            if comp_art:
-                pix_comp = get_cached_pixmap(comp_art, 220, 220)
-                if (not pix_comp or pix_comp.isNull()) and is_video_file(comp_art) and os.path.exists(comp_art):
-                    from ui.image_cache import extract_video_thumbnail
-                    thumb = extract_video_thumbnail(comp_art)
-                    if thumb and os.path.exists(thumb):
-                        pix_comp = get_cached_pixmap(thumb, 220, 220)
-                if not pix_comp or pix_comp.isNull():
-                    pix_comp = QPixmap(220, 220)
-                    pix_comp.fill(QColor(20, 20, 30))
-
-                pass_p = comp_art if (not is_video_file(comp_art) or current_mode == "compact") else ""
-                self.compact_art_widget.set_pixmap(pix_comp, art_path=pass_p)
-                if is_video_file(comp_art) and current_mode != "compact" and hasattr(self.compact_art_widget, 'stop_video'):
-                    self.compact_art_widget.stop_video()
-            else:
-                self.compact_art_widget.set_pixmap(None)
-
-        if hasattr(self, 'compact_art') and self.compact_art:
-            pix_comp_raw = get_cached_pixmap(comp_art, 100, 100) if comp_art else None
-            self.compact_art.setPixmap(pix_comp_raw or QPixmap())
-
-        # 3. Modo Expandido (self.expanded_page.artwork_ekg_widget)
-        if hasattr(self, 'expanded_page') and self.expanded_page and hasattr(self.expanded_page, 'artwork_ekg_widget') and self.expanded_page.artwork_ekg_widget:
-            exp_art_mode = p_exp.get("inner_art_mode", "auto")
-            self.expanded_page.artwork_ekg_widget.always_play = (exp_art_mode == "custom_always")
-            if exp_art:
-                pix_exp = get_cached_pixmap(exp_art, 1200, 760)
-                if (not pix_exp or pix_exp.isNull()) and is_video_file(exp_art) and os.path.exists(exp_art):
-                    from ui.image_cache import extract_video_thumbnail
-                    thumb = extract_video_thumbnail(exp_art)
-                    if thumb and os.path.exists(thumb):
-                        pix_exp = get_cached_pixmap(thumb, 1200, 760)
-                if not pix_exp or pix_exp.isNull():
-                    pix_exp = QPixmap(1200, 760)
-                    pix_exp.fill(QColor(20, 20, 30))
-
-                pass_p = exp_art if (not is_video_file(exp_art) or current_mode == "expanded") else ""
-                if hasattr(self.expanded_page, 'apply_album_art'):
-                    self.expanded_page.apply_album_art(pix_exp, art_path=pass_p)
-                else:
-                    self.expanded_page.artwork_ekg_widget.set_album_art(pix_exp, art_path=pass_p)
-                if is_video_file(exp_art) and current_mode != "expanded" and hasattr(self.expanded_page.artwork_ekg_widget, 'stop_video'):
-                    self.expanded_page.artwork_ekg_widget.stop_video()
-            else:
-                if hasattr(self.expanded_page, 'apply_album_art'):
-                    self.expanded_page.apply_album_art(None, art_path="")
-                else:
-                    self.expanded_page.artwork_ekg_widget.set_album_art(None)
-
-        # 4. Color del degradado automático derivado del arte del modo ACTIVO
-        active_art = norm_art if current_mode == "normal" else (comp_art if current_mode == "compact" else exp_art)
-        if active_art:
-            active_pix = get_cached_pixmap(active_art, 250, 250)
-            if (not active_pix or active_pix.isNull()) and is_video_file(active_art) and os.path.exists(active_art):
+        def _load_pix(path: str, w: int, h: int) -> QPixmap:
+            pix = get_cached_pixmap(path, w, h)
+            if (not pix or pix.isNull()) and is_video_file(path) and os.path.exists(path):
                 from ui.image_cache import extract_video_thumbnail
-                thumb = extract_video_thumbnail(active_art)
+                thumb = extract_video_thumbnail(path)
                 if thumb and os.path.exists(thumb):
-                    active_pix = get_cached_pixmap(thumb, 250, 250)
-            if active_pix and not active_pix.isNull():
-                self.current_pixmap = active_pix
-                extracted_stops = extract_dominant_gradient_colors(active_pix, max_colors=4)
-                self.auto_gradient_colors = extracted_stops
-                if self.background_type == "gradient" and self.theme_mode == "gradient_auto":
-                    self.config.set_personalization(self.view_mode, "auto_gradient_colors", extracted_stops)
-                    self.container.set_gradient_colors(extracted_stops, theme_mode="gradient_auto")
-                    if getattr(self, 'button_color_source', 'gradient') == "gradient":
-                        self._apply_button_style()
+                    pix = get_cached_pixmap(thumb, w, h)
+            if not pix or pix.isNull():
+                pix = QPixmap(w, h)
+                pix.fill(QColor(20, 20, 30))
+            return pix
+
+        if current_mode == "normal":
+            if hasattr(self, 'ekg_bg') and self.ekg_bg:
+                self.ekg_bg.set_art_mode(p_active.get("inner_art_mode", "auto"))
+                self.ekg_bg.set_cover_shape(p_active.get("cover_shape", "rounded"))
+                pix_norm = _load_pix(active_art, 250, 250)
+                self.ekg_bg.set_album_art(pix_norm, art_path=active_art)
+            active_pix = get_cached_pixmap(active_art, 250, 250)
+        elif current_mode == "compact":
+            if hasattr(self, 'compact_art_widget') and self.compact_art_widget:
+                comp_art_mode = p_active.get("inner_art_mode", "auto")
+                self.compact_art_widget.always_play = (comp_art_mode == "custom_always")
+                self.compact_art_widget.set_cover_shape(p_active.get("cover_shape", "rounded"))
+                pix_comp = _load_pix(active_art, 220, 220)
+                self.compact_art_widget.set_pixmap(pix_comp, art_path=active_art)
+            if hasattr(self, 'compact_art') and self.compact_art:
+                pix_comp_raw = get_cached_pixmap(active_art, 100, 100)
+                self.compact_art.setPixmap(pix_comp_raw or QPixmap())
+            active_pix = get_cached_pixmap(active_art, 220, 220)
+        else:
+            if hasattr(self, 'expanded_page') and self.expanded_page and hasattr(self.expanded_page, 'artwork_ekg_widget') and self.expanded_page.artwork_ekg_widget:
+                exp_art_mode = p_active.get("inner_art_mode", "auto")
+                self.expanded_page.artwork_ekg_widget.always_play = (exp_art_mode == "custom_always")
+                pix_exp = _load_pix(active_art, 1200, 760)
+                if hasattr(self.expanded_page, 'apply_album_art'):
+                    self.expanded_page.apply_album_art(pix_exp, art_path=active_art)
+                else:
+                    self.expanded_page.artwork_ekg_widget.set_album_art(pix_exp, art_path=active_art)
+            active_pix = get_cached_pixmap(active_art, 250, 250)
+
+        # Color del degradado automático derivado del arte del modo ACTIVO (sin escritura síncrona a disco por skip)
+        if (not active_pix or active_pix.isNull()) and is_video_file(active_art) and os.path.exists(active_art):
+            from ui.image_cache import extract_video_thumbnail
+            thumb = extract_video_thumbnail(active_art)
+            if thumb and os.path.exists(thumb):
+                active_pix = get_cached_pixmap(thumb, 250, 250)
+        if active_pix and not active_pix.isNull():
+            self.current_pixmap = active_pix
+            extracted_stops = extract_dominant_gradient_colors(active_pix, max_colors=4)
+            self.auto_gradient_colors = extracted_stops
+            if self.background_type == "gradient" and self.theme_mode == "gradient_auto":
+                p_active["auto_gradient_colors"] = extracted_stops
+                self.container.set_gradient_colors(extracted_stops, theme_mode="gradient_auto")
+                if getattr(self, 'button_color_source', 'gradient') == "gradient":
+                    self._apply_button_style()
 
     def toggle_favorite(self):
         meta = self.mpris.current_metadata
@@ -3801,87 +3720,6 @@ class FloatingMusicPlayer(QWidget):
                 self.config.set("pos_x", curr_x)
                 self.config.set("pos_y", curr_y)
 
-    def is_autostart_enabled(self) -> bool:
-        if sys.platform == "win32":
-            try:
-                import winreg
-                with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Run", 0, winreg.KEY_READ) as key:
-                    val, _ = winreg.QueryValueEx(key, "CustomMusicPlayer")
-                    return bool(val)
-            except Exception:
-                return False
-        else:
-            return os.path.exists(os.path.expanduser("~/.config/autostart/custom-music-player.desktop"))
-
-    def toggle_autostart(self):
-        if sys.platform == "win32":
-            try:
-                import winreg
-                run_key = r"Software\Microsoft\Windows\CurrentVersion\Run"
-                if self.is_autostart_enabled():
-                    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, run_key, 0, winreg.KEY_SET_VALUE) as key:
-                        try:
-                            winreg.DeleteValue(key, "CustomMusicPlayer")
-                        except FileNotFoundError:
-                            pass
-                else:
-                    if getattr(sys, "frozen", False):
-                        exe_cmd = f'"{sys.executable}"'
-                    else:
-                        main_script = os.path.abspath(sys.argv[0])
-                        exe_cmd = f'"{sys.executable}" "{main_script}"'
-                    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, run_key, 0, winreg.KEY_SET_VALUE) as key:
-                        winreg.SetValueEx(key, "CustomMusicPlayer", 0, winreg.REG_SZ, exe_cmd)
-            except Exception as e:
-                print(f"[Autostart] Error configurando inicio automático en Windows: {e}")
-        else:
-            autostart_path = os.path.expanduser("~/.config/autostart/custom-music-player.desktop")
-            if os.path.exists(autostart_path):
-                os.remove(autostart_path)
-            else:
-                os.makedirs(os.path.dirname(autostart_path), exist_ok=True)
-                if getattr(sys, "frozen", False):
-                    exec_cmd = f'"{sys.executable}"'
-                    work_dir = os.path.dirname(sys.executable)
-                else:
-                    main_script = os.path.abspath(sys.argv[0])
-                    exec_cmd = f'"{sys.executable}" "{main_script}"'
-                    work_dir = os.path.dirname(main_script)
-                content = f"""[Desktop Entry]
-Type=Application
-Name=Custom Floating Music Player
-Comment=Reproductor flotante de música personalizado
-Exec={exec_cmd}
-WorkingDirectory={work_dir}
-Icon=multimedia-audio-player
-Terminal=false
-Categories=AudioVideo;Player;
-X-GNOME-Autostart-enabled=true
-X-KDE-autostart-after=panel
-"""
-                with open(autostart_path, "w", encoding="utf-8") as f:
-                    f.write(content)
-                os.chmod(autostart_path, 0o755)
-
-    def align_bottom_left(self) -> None:
-        screen = self.screen() or QApplication.primaryScreen()
-        if screen:
-            geom = screen.availableGeometry()
-            target_h = COMPACT_HEIGHT if self.view_mode == "compact" else NORMAL_HEIGHT
-            x = geom.x() + 40
-            y = geom.y() + geom.height() - target_h - 40
-            self._is_programmatic_move = True
-            try:
-                self.move(x, y)
-                mode_prefix = "compact" if self.view_mode == "compact" else "normal"
-                self.config.set(f"{mode_prefix}_pos_x", x)
-                self.config.set(f"{mode_prefix}_pos_y", y)
-                self.config.set(f"{mode_prefix}_user_moved", False)
-                self.config.set("pos_x", x)
-                self.config.set("pos_y", y)
-            finally:
-                QTimer.singleShot(150, self._clear_programmatic_move)
-
     def _choose_music_folder(self) -> None:
         current = self.config.get("music_folder", "")
         folder = QFileDialog.getExistingDirectory(self, "Seleccionar Carpeta de Música Local", current)
@@ -3893,62 +3731,6 @@ X-KDE-autostart-after=panel
         self.config.set_personalization(self.view_mode, "stays_on_top", self.stays_on_top)
         self.set_window_flags()
         self.show()
-
-    def _toggle_slideshow_menu(self) -> None:
-        new_state = self.container.toggle_slideshow()
-        self.config.set_personalization(self.view_mode, "bg_slideshow_enabled", new_state)
-
-    def _set_bg_aspect_mode(self, mode: str) -> None:
-        self.container.set_aspect_mode(mode)
-        self.config.set_personalization(self.view_mode, "bg_aspect_mode", mode)
-
-    def _choose_inner_image(self) -> None:
-        file_path, _ = QFileDialog.getOpenFileName(
-            self, f"Seleccionar Carátula Personalizada ({self.view_mode})", "", "Medios soportados (*.png *.jpg *.jpeg *.webp *.gif *.mp4 *.webm *.mkv);;Videos (*.mp4 *.webm *.mkv);;Animaciones (*.gif);;Imágenes (*.png *.jpg *.jpeg *.webp);;Todos (*.*)"
-        )
-        if file_path:
-            self.custom_inner_image = file_path
-            self.inner_art_mode = "custom_always"
-            self.config.set_personalization(self.view_mode, "custom_inner_image", file_path)
-            self.config.set_personalization(self.view_mode, "inner_art_mode", "custom_always")
-            self._last_applied_art_key = None
-            self.load_album_art(self.current_art_url)
-            if hasattr(self, 'expanded_page') and self.expanded_page:
-                if hasattr(self.expanded_page, 'refresh_library_views'):
-                    self.expanded_page.refresh_library_views()
-
-    def _set_inner_art_mode(self, mode: str) -> None:
-        self.inner_art_mode = mode
-        if hasattr(self, 'ekg_bg') and self.ekg_bg and self.view_mode == "normal":
-            self.ekg_bg.set_art_mode(mode)
-        self.config.set_personalization(self.view_mode, "inner_art_mode", mode)
-        self.load_album_art(getattr(self, 'current_art_url', None))
-
-    def _choose_bg_image(self) -> None:
-        media_filters = (
-            "Todos los medios soportados (*.png *.jpg *.jpeg *.webp *.jfif *.bmp *.gif *.mp4 *.webm *.mkv *.avi *.mov *.wmv *.flv *.m4v *.ts *.ogv *.3gp);;"
-            "Videos (*.mp4 *.webm *.mkv *.avi *.mov *.wmv *.flv *.m4v *.ts *.ogv *.3gp);;"
-            "Imágenes y GIFs (*.png *.jpg *.jpeg *.webp *.jfif *.bmp *.gif);;"
-            "Todos los archivos (*)"
-        )
-        file_path, _ = QFileDialog.getOpenFileName(
-            self, f"Seleccionar Fondo ({self.view_mode})", "", media_filters
-        )
-        if file_path:
-            self.background_type = "image"
-            if self.container.set_custom_image(file_path):
-                self.config.set_personalization(self.view_mode, "background_image", file_path)
-                self.config.set_personalization(self.view_mode, "background_type", "image")
-
-    def _choose_bg_folder(self) -> None:
-        folder_path = QFileDialog.getExistingDirectory(
-            self, f"Seleccionar Carpeta de Fondos ({self.view_mode})", ""
-        )
-        if folder_path:
-            self.background_type = "image"
-            if self.container.set_folder_path(folder_path):
-                self.config.set_personalization(self.view_mode, "bg_folder", folder_path)
-                self.config.set_personalization(self.view_mode, "background_type", "image")
 
     def _update_compact_play_style(self) -> None:
         if not hasattr(self, 'btn_compact_play') or not self.btn_compact_play:
@@ -4033,12 +3815,4 @@ X-KDE-autostart-after=panel
             self.compact_ekg_bg.update()
         if hasattr(self, 'compact_waveform') and self.compact_waveform:
             self.compact_waveform.update()
-
-    def _pick_custom_color(self) -> None:
-        color = QColorDialog.getColor(QColor(self.accent_color), self, "Seleccionar Color de Tema")
-        if color.isValid():
-            self._set_theme_color(color.name(), save_to_img=True)
-
-
-
 

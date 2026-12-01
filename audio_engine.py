@@ -1,30 +1,15 @@
 import os
 import random
+import threading
+import time
 from typing import Optional, Dict, Any, List
 
-from PyQt6.QtCore import QObject, pyqtSignal, pyqtSlot, QUrl
+from PyQt6.QtCore import QObject, QTimer, pyqtSignal, pyqtSlot, QUrl
 from PyQt6.QtMultimedia import QMediaPlayer, QAudioOutput
 
 from library_manager import scan_music_folder_fast, LibraryScannerThread, sort_tracks
 from config_manager import ConfigManager
 from database_manager import get_database_manager
-
-
-def _silence_ffmpeg_warnings() -> None:
-    """Silencia advertencias de bajo nivel de FFmpeg (ej. demuxer de FLAC/MP3 con mimetypes de imagen no estándar)."""
-    try:
-        import ctypes
-        import ctypes.util
-        lib = ctypes.util.find_library('avutil') or 'libavutil.so'
-        if lib:
-            avutil = ctypes.CDLL(lib)
-            if hasattr(avutil, 'av_log_set_level'):
-                avutil.av_log_set_level(16)  # AV_LOG_ERROR
-    except Exception:
-        pass
-
-
-_silence_ffmpeg_warnings()
 
 
 class AudioEngine(QObject):
@@ -66,6 +51,11 @@ class AudioEngine(QObject):
         self._last_pos_sec: int = -1
         self._playback_logged: bool = False
         self.remote_output_interceptor: Optional[Any] = None
+        self._last_media_cmd: tuple[str, str, float] = ("", "", 0.0)
+        self._save_index_timer = QTimer(self)
+        self._save_index_timer.setSingleShot(True)
+        self._save_index_timer.setInterval(500)
+        self._save_index_timer.timeout.connect(self._flush_current_index)
 
         self.player.positionChanged.connect(self._on_position_changed)
         self.player.durationChanged.connect(self._on_duration_changed)
@@ -90,10 +80,6 @@ class AudioEngine(QObject):
         if self.current_metadata:
             return dict(self.current_metadata)
         return None
-
-    def get_current_track(self) -> Optional[Dict[str, Any]]:
-        """Alias de compatibilidad para current_track."""
-        return self.current_track
 
     @pyqtSlot()
     def refresh(self) -> None:
@@ -165,9 +151,16 @@ class AudioEngine(QObject):
             self.scanner_thread.quit()
             self.scanner_thread.wait()
 
+    def _flush_current_index(self) -> None:
+        """Persiste en disco el índice actual tras agrupar cambios rápidos de pista."""
+        self.config.set("current_index", self.current_index)
+
     @pyqtSlot()
     def shutdown(self) -> None:
         """Cierre ordenado de los recursos del motor de audio y persistencia."""
+        if self._save_index_timer.isActive():
+            self._save_index_timer.stop()
+            self._flush_current_index()
         self.stop_scanner()
         try:
             self.db.shutdown(timeout=3.0)
@@ -238,12 +231,31 @@ class AudioEngine(QObject):
         if len(self.shuffled_indices) != count or (count > 0 and set(self.shuffled_indices) != set(range(count))):
             self._rebuild_shuffle_indices()
 
+    def _enrich_track_async(self, index: int, file_path: str) -> None:
+        """Lee metadatos/carátula faltantes en segundo plano sin bloquear el cambio inmediato de canción."""
+        def _worker() -> None:
+            try:
+                from library_manager import read_track_metadata
+                enriched = read_track_metadata(file_path)
+                if not enriched:
+                    return
+                def _apply() -> None:
+                    if 0 <= index < len(self.playlist) and (self.playlist[index].get("file_path") or "") == file_path:
+                        self.playlist[index].update(enriched)
+                        if self.current_index == index:
+                            self.current_metadata = self.playlist[index]
+                            self.metadata_changed.emit(self.current_metadata)
+                QTimer.singleShot(0, _apply)
+            except Exception as e:
+                print(f"[AudioEngine] Error leyendo metadatos asíncronos de {file_path}: {e}")
+
+        threading.Thread(target=_worker, daemon=True).start()
+
     def _load_track(self, index: int, auto_play: bool = True) -> None:
         if not self.playlist or index < 0 or index >= len(self.playlist):
             return
 
         self.current_index = index
-        self.config.set("current_index", index)
         self._last_pos_sec = -1
         self._playback_logged = False
         track = self.playlist[index]
@@ -253,25 +265,19 @@ class AudioEngine(QObject):
         if is_url:
             self.current_metadata = track
             self.player.setSource(QUrl(file_path))
-            self.metadata_changed.emit(track)
             if auto_play:
                 self.player.play()
+            self._save_index_timer.start()
+            self.metadata_changed.emit(track)
         elif os.path.exists(file_path):
-            if not track.get("art_url") or track.get("artist") in ("Cargando metadatos...", "Artista desconocido"):
-                try:
-                    from library_manager import read_track_metadata
-                    enriched = read_track_metadata(file_path)
-                    if enriched:
-                        track.update(enriched)
-                        self.playlist[index] = track
-                except Exception as e:
-                    print(f"[AudioEngine] Error leyendo metadatos síncronos de {file_path}: {e}")
-
             self.current_metadata = track
             self.player.setSource(QUrl.fromLocalFile(file_path))
-            self.metadata_changed.emit(track)
             if auto_play:
                 self.player.play()
+            self._save_index_timer.start()
+            self.metadata_changed.emit(track)
+            if not track.get("art_url") or track.get("artist") in ("Cargando metadatos...", "Artista desconocido"):
+                self._enrich_track_async(index, file_path)
         else:
             print(f"[AudioEngine] Archivo o recurso no encontrado: {file_path}")
 
@@ -305,6 +311,65 @@ class AudioEngine(QObject):
             self.play_index(new_index)
         return new_index
 
+    def get_playback_status(self) -> str:
+        """Devuelve el estado de reproducción actual en formato MPRIS ('Playing', 'Paused', 'Stopped')."""
+        state = self.player.playbackState()
+        return {
+            QMediaPlayer.PlaybackState.PlayingState: "Playing",
+            QMediaPlayer.PlaybackState.PausedState: "Paused",
+        }.get(state, "Stopped")
+
+    @pyqtSlot(str, str)
+    def dispatch_media_action(self, action: str, source: str = "os") -> None:
+        """Despacha comandos de teclas multimedia deduplicando entregas dobles entre SO (MPRIS2/SMTC) y Qt."""
+        act = (action or "").strip().lower()
+        src = (source or "os").strip().lower()
+        group_map = {
+            "play": "transport_play",
+            "pause": "transport_play",
+            "play_pause": "transport_play",
+            "next": "next",
+            "previous": "previous",
+            "stop": "stop",
+            "fast_forward": "fast_forward",
+            "rewind": "rewind",
+            "cycle_loop": "cycle_loop",
+            "toggle_shuffle": "toggle_shuffle",
+        }
+        group = group_map.get(act)
+        if not group:
+            return
+
+        now = time.monotonic()
+        last_src, last_group, last_ts = self._last_media_cmd
+        # Solo suprime el duplicado si proviene de una fuente DISTINTA (ej. MPRIS2 + Qt KeyPress)
+        # para el mismo evento físico dentro de una ventana corta (<250ms).
+        if last_src and last_src != src and last_group == group and (now - last_ts) < 0.25:
+            return
+
+        self._last_media_cmd = (src, group, now)
+
+        if act == "play":
+            self.play()
+        elif act == "pause":
+            self.pause()
+        elif act == "play_pause":
+            self.play_pause()
+        elif act == "stop":
+            self.stop()
+        elif act == "next":
+            self.next()
+        elif act == "previous":
+            self.previous()
+        elif act == "fast_forward":
+            self.seek_relative(5)
+        elif act == "rewind":
+            self.seek_relative(-5)
+        elif act == "cycle_loop":
+            self.cycle_loop_status()
+        elif act == "toggle_shuffle":
+            self.toggle_shuffle()
+
     @pyqtSlot()
     def play_pause(self) -> None:
         if callable(self.remote_output_interceptor) and self.remote_output_interceptor("play_pause", {}):
@@ -325,14 +390,32 @@ class AudioEngine(QObject):
 
     @pyqtSlot()
     def play(self) -> None:
-        self.play_pause()
+        if callable(self.remote_output_interceptor) and self.remote_output_interceptor("play", {}):
+            return
+        if not self.playlist:
+            music_folder = self.config.get("music_folder", "")
+            if music_folder:
+                self.load_music_folder(music_folder, auto_play=True)
+            return
+
+        state = self.player.playbackState()
+        if state == QMediaPlayer.PlaybackState.PlayingState:
+            return
+        if self.player.mediaStatus() == QMediaPlayer.MediaStatus.NoMedia:
+            self._load_track(self.current_index, auto_play=True)
+        else:
+            self.player.play()
 
     @pyqtSlot()
     def pause(self) -> None:
+        if callable(self.remote_output_interceptor) and self.remote_output_interceptor("pause", {}):
+            return
         self.player.pause()
 
     @pyqtSlot()
     def stop(self) -> None:
+        if callable(self.remote_output_interceptor) and self.remote_output_interceptor("stop", {}):
+            return
         self.player.stop()
 
     @pyqtSlot()
@@ -480,6 +563,18 @@ class AudioEngine(QObject):
         self.audio_output.setVolume(vol)
         self.config.set("volume", vol)
         self.volume_changed.emit(vol)
+
+    @pyqtSlot(str)
+    def set_loop_status(self, status: str) -> None:
+        normalized = {
+            "none": "None",
+            "playlist": "Playlist",
+            "track": "Track",
+        }.get((status or "").strip().lower())
+        if normalized and normalized != self.loop_status:
+            self.loop_status = normalized
+            self.config.set("loop_mode", self.loop_status)
+            self.loop_status_changed.emit(self.loop_status)
 
     @pyqtSlot()
     def cycle_loop_status(self) -> None:

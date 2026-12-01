@@ -31,17 +31,16 @@ from PyQt6.QtWidgets import (
 from config_manager import get_config_manager
 from database_manager import get_database_manager
 from library_manager import UNKNOWN_ARTIST
-from ui.image_cache import get_cached_pixmap, get_cached_rounded_pixmap, resolve_library_art, clean_art_path
+from ui.image_cache import (
+    _trim_cache_if_needed,
+    clean_art_path,
+    get_cached_pixmap,
+    get_cached_rounded_pixmap,
+    resolve_library_art,
+)
 from ui.color_extractor import get_contrasting_text_color
-from ui.icon_manager import set_button_icon
 
 _PLAYLIST_COVER_CACHE: Dict[tuple, QPixmap] = {}
-
-
-def _trim_cache_if_needed(cache: dict, max_size: int = 150, prune_count: int = 30) -> None:
-    if len(cache) > max_size:
-        for k in list(cache.keys())[:prune_count]:
-            cache.pop(k, None)
 
 
 # Usar implementación canónica de color de contraste
@@ -785,6 +784,7 @@ class PlaylistDetailView(QWidget):
         """)
         self.btn_delete_pl.clicked.connect(self._on_delete_playlist)
         header_layout.addWidget(self.btn_delete_pl)
+        header_layout.addSpacing(92)
 
         layout.addLayout(header_layout)
 
@@ -1427,7 +1427,7 @@ class MusicHomeView(QWidget):
         search_layout.addWidget(self.btn_clear_search)
 
         search_row.addWidget(search_frame, stretch=1)
-        search_row.addSpacing(54)
+        search_row.addSpacing(92)
 
         main_layout.addLayout(search_row)
 

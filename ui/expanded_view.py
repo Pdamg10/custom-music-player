@@ -1,7 +1,6 @@
 import os
 import time
 import random
-import urllib.parse
 from typing import Optional, Dict, Any, List
 from PyQt6.QtCore import Qt, pyqtSignal, QSize, QPoint, QPointF, QRect, QRectF, QTimer, QEvent, QObject, QModelIndex, QUrl
 from PyQt6.QtMultimedia import QMediaPlayer, QVideoSink
@@ -11,7 +10,7 @@ from PyQt6.QtGui import (
 )
 from PyQt6.QtWidgets import (
     QWidget, QLabel, QPushButton, QHBoxLayout, QVBoxLayout,
-    QLineEdit, QScrollArea, QFrame, QStackedWidget, QSlider,
+    QLineEdit, QScrollArea, QFrame, QStackedWidget,
     QGridLayout, QSizePolicy, QListWidget, QListWidgetItem,
     QMenu, QMessageBox, QApplication, QDialog,
     QStyledItemDelegate, QStyleOptionViewItem, QStyle, QComboBox
@@ -30,19 +29,16 @@ from ui.image_cache import (
     _PLACEHOLDER_CACHE,
     resolve_library_art,
     resolve_now_playing_art,
-    clean_art_path,
     is_gif_file,
     is_video_file,
 )
 
 from library_manager import (
     SORT_OPTIONS,
-    _get_track_download_timestamp,
     sort_tracks,
 )
 
 from ui.icon_manager import (
-    get_tinted_icon,
     get_tinted_pixmap,
     set_button_icon,
     get_volume_icon_name,
@@ -281,9 +277,6 @@ class ExpandedArtworkDisplayWidget(QWidget):
             self.anim_timer.start()
 
     def start(self) -> None:
-        self.set_playing(True)
-
-    def resume(self) -> None:
         self.set_playing(True)
 
     def stop(self) -> None:
@@ -645,80 +638,6 @@ class ExpandedArtworkDisplayWidget(QWidget):
         self._cached_overlay_key = cache_key
         self._cached_overlay_pixmap = pm
         return pm
-
-    def _paint_feathered_edges(self, p: QPainter, w: float, h: float) -> None:
-        """Aplica un difuminado suave en los 4 bordes y esquinas para fundir la carátula orgánicamente."""
-        p.save()
-        bg_c = QColor(8, 11, 20)
-
-        fade_top = min(75.0, h * 0.16)
-        fade_bottom = min(110.0, h * 0.24)
-        fade_side = min(80.0, w * 0.13)
-
-        # Borde superior (fade out suave hacia arriba)
-        top_grad = QLinearGradient(0, 0, 0, fade_top)
-        top_grad.setColorAt(0.0, QColor(bg_c.red(), bg_c.green(), bg_c.blue(), 235))
-        top_grad.setColorAt(0.50, QColor(bg_c.red(), bg_c.green(), bg_c.blue(), 110))
-        top_grad.setColorAt(1.0, QColor(bg_c.red(), bg_c.green(), bg_c.blue(), 0))
-        p.fillRect(QRectF(0, 0, w, fade_top), QBrush(top_grad))
-
-        # Borde inferior (fade out hacia abajo enmarcando controles con máxima legibilidad)
-        bottom_grad = QLinearGradient(0, h, 0, h - fade_bottom)
-        bottom_grad.setColorAt(0.0, QColor(bg_c.red(), bg_c.green(), bg_c.blue(), 245))
-        bottom_grad.setColorAt(0.45, QColor(bg_c.red(), bg_c.green(), bg_c.blue(), 130))
-        bottom_grad.setColorAt(1.0, QColor(bg_c.red(), bg_c.green(), bg_c.blue(), 0))
-        p.fillRect(QRectF(0, h - fade_bottom, w, fade_bottom), QBrush(bottom_grad))
-
-        # Borde lateral izquierdo
-        left_grad = QLinearGradient(0, 0, fade_side, 0)
-        left_grad.setColorAt(0.0, QColor(bg_c.red(), bg_c.green(), bg_c.blue(), 220))
-        left_grad.setColorAt(0.50, QColor(bg_c.red(), bg_c.green(), bg_c.blue(), 90))
-        left_grad.setColorAt(1.0, QColor(bg_c.red(), bg_c.green(), bg_c.blue(), 0))
-        p.fillRect(QRectF(0, 0, fade_side, h), QBrush(left_grad))
-
-        # Borde lateral derecho
-        right_grad = QLinearGradient(w, 0, w - fade_side, 0)
-        right_grad.setColorAt(0.0, QColor(bg_c.red(), bg_c.green(), bg_c.blue(), 220))
-        right_grad.setColorAt(0.50, QColor(bg_c.red(), bg_c.green(), bg_c.blue(), 90))
-        right_grad.setColorAt(1.0, QColor(bg_c.red(), bg_c.green(), bg_c.blue(), 0))
-        p.fillRect(QRectF(w - fade_side, 0, fade_side, h), QBrush(right_grad))
-
-        # Viñeta suave en las 4 esquinas
-        corner_r = max(fade_side, fade_top) * 1.3
-        quadrants = [
-            (0.0, 0.0, 0.0, 0.0),
-            (w, 0.0, w - corner_r, 0.0),
-            (0.0, h, 0.0, h - corner_r),
-            (w, h, w - corner_r, h - corner_r)
-        ]
-        for cx, cy, rx, ry in quadrants:
-            c_grad = QRadialGradient(cx, cy, corner_r)
-            c_grad.setColorAt(0.0, QColor(bg_c.red(), bg_c.green(), bg_c.blue(), 230))
-            c_grad.setColorAt(0.50, QColor(bg_c.red(), bg_c.green(), bg_c.blue(), 75))
-            c_grad.setColorAt(1.0, QColor(bg_c.red(), bg_c.green(), bg_c.blue(), 0))
-            p.fillRect(QRectF(rx, ry, corner_r, corner_r), QBrush(c_grad))
-
-        p.restore()
-
-    def _paint_lyrics_scrim(self, p: QPainter, w: float, h: float) -> None:
-        """Aplica un velo suave para legibilidad de letras sin ocultar la carátula o video."""
-        if not self.album_art or self.album_art.isNull():
-            return
-
-        if not getattr(self, 'show_lyrics', True):
-            return
-
-        opacity_val = float(getattr(self, 'scrim_opacity', 0.35))
-        opacity_val = max(0.12, min(0.55, opacity_val))
-
-        p.save()
-        scrim_grad = QLinearGradient(0, 0, 0, h)
-        scrim_grad.setColorAt(0.0, QColor(8, 10, 18, int(opacity_val * 160)))
-        scrim_grad.setColorAt(0.35, QColor(8, 10, 18, int(opacity_val * 120)))
-        scrim_grad.setColorAt(0.75, QColor(8, 10, 18, int(opacity_val * 150)))
-        scrim_grad.setColorAt(1.0, QColor(8, 10, 18, int(opacity_val * 210)))
-        p.fillRect(QRectF(0, 0, w, h), QBrush(scrim_grad))
-        p.restore()
 
     def _paint_full_bleed(self, p: QPainter, w: float, h: float) -> None:
         """Renderiza la carátula o video/GIF llenando el 100% del área con aceleración de hardware."""
@@ -1167,9 +1086,6 @@ class ExpandedArtworkDisplayWidget(QWidget):
 
         p.restore()
 
-
-VinylTurntableWidget = ExpandedArtworkDisplayWidget
-ArtworkEKGDisplayWidget = ExpandedArtworkDisplayWidget
 
 class SongCardWidget(QFrame):
     """Tarjeta individual unificada para canciones en Escuchados recientemente y Todas tus canciones."""
@@ -1785,6 +1701,7 @@ class ExpandedPageView(QWidget):
     toggle_art_mode_requested = pyqtSignal()
     open_add_link_requested = pyqtSignal()
     open_remote_connect_requested = pyqtSignal()
+    minimize_requested = pyqtSignal()
 
     def __init__(
         self,
@@ -1818,6 +1735,12 @@ class ExpandedPageView(QWidget):
         self.expanded_cover_fit: str = "full_bleed"
         self.expanded_show_lyrics: bool = True
         self.expanded_scrim_opacity: float = 0.35
+        self._last_highlighted_queue_row: int = -1
+        self._pending_lyrics_meta: Optional[dict] = None
+        self._lyrics_debounce_timer = QTimer(self)
+        self._lyrics_debounce_timer.setSingleShot(True)
+        self._lyrics_debounce_timer.setInterval(150)
+        self._lyrics_debounce_timer.timeout.connect(self._flush_pending_lyrics)
 
         if self.config and hasattr(self.config, 'get'):
             self.library_sort_order = self.config.get("library_sort_order", "recent")
@@ -1833,16 +1756,6 @@ class ExpandedPageView(QWidget):
 
         self.init_ui()
         self.update_shuffle_status(self.is_shuffle_active)
-
-    def _get_config_val(self, key: str, default: Any = None) -> Any:
-        if self.config and hasattr(self.config, 'get'):
-            return self.config.get(key, default)
-        p = self.parentWidget()
-        while p:
-            if hasattr(p, 'config') and hasattr(p.config, 'get'):
-                return p.config.get(key, default)
-            p = p.parentWidget()
-        return default
 
     def _set_config_val(self, key: str, value: Any) -> None:
         if self.config and hasattr(self.config, 'set'):
@@ -1863,20 +1776,6 @@ class ExpandedPageView(QWidget):
             self.playlists_page_view.set_audio_engine(engine)
         if engine:
             self.update_shuffle_status(getattr(engine, 'is_shuffle', False))
-
-    def set_config(self, config: Any) -> None:
-        self.config = config
-        if config and hasattr(config, 'get'):
-            self.library_sort_order = config.get("library_sort_order", "recent")
-            self.library_view_mode = config.get("library_view_mode", "grid")
-            if hasattr(self, 'combo_sort') and self.combo_sort:
-                idx = self.combo_sort.findData(self.library_sort_order)
-                if idx >= 0:
-                    self.combo_sort.blockSignals(True)
-                    self.combo_sort.setCurrentIndex(idx)
-                    self.combo_sort.blockSignals(False)
-            if hasattr(self, '_update_view_mode_buttons'):
-                self._update_view_mode_buttons()
 
     def set_brand_name(self, name: str) -> None:
         self.brand_name = name or "RED WORLD"
@@ -2118,7 +2017,19 @@ class ExpandedPageView(QWidget):
         center_layout.setContentsMargins(18, 16, 18, 16)
         center_layout.setSpacing(12)
 
-        # Botón de Acción Cerrar Aplicación (Overlay circular flotante)
+        # Botones de Ventana Minimizar y Cerrar (Overlay circular flotante en esquina superior derecha)
+        self.btn_minimize = QPushButton("–", self.center_area)
+        self.btn_minimize.setObjectName("ExpandedMinimizeBtn")
+        self.btn_minimize.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.btn_minimize.setFixedSize(32, 32)
+        self.btn_minimize.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_minimize.setToolTip("Minimizar")
+        self.btn_minimize.setStyleSheet(
+            "QPushButton#ExpandedMinimizeBtn { font-size: 16px; font-weight: bold; border-radius: 16px; padding: 0px; border: 1px solid rgba(255, 255, 255, 0.20); background: rgba(20, 24, 38, 0.70); color: #ffffff; } "
+            "QPushButton#ExpandedMinimizeBtn:hover { color: #ffffff; background-color: rgba(255, 255, 255, 0.22); border: 1px solid rgba(255, 255, 255, 0.60); }"
+        )
+        self.btn_minimize.clicked.connect(self.minimize_requested.emit)
+
         self.btn_close = QPushButton("×", self.center_area)
         self.btn_close.setObjectName("ExpandedCloseBtn")
         self.btn_close.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
@@ -2221,7 +2132,7 @@ class ExpandedPageView(QWidget):
         search_layout.addWidget(self.btn_lib_search_clear)
 
         search_row.addWidget(search_frame, stretch=1)
-        search_row.addSpacing(54)
+        search_row.addSpacing(92)
         page_lib_layout.addLayout(search_row)
 
         self.scroll_lib = QScrollArea(self.page_library)
@@ -2365,6 +2276,7 @@ class ExpandedPageView(QWidget):
 
         track_info_col.addLayout(sub_info_row)
         header_top_row.addLayout(track_info_col, stretch=1)
+        header_top_row.addSpacing(84)
         np_overlay_layout.addLayout(header_top_row)
 
         # --- B. ÁREA CENTRAL (Letras Flotantes con Desenfoque o Espacio Abierto) ---
@@ -2666,6 +2578,28 @@ class ExpandedPageView(QWidget):
                         }}
                     """)
 
+        if hasattr(self, 'btn_minimize') and self.btn_minimize:
+            self.btn_minimize.setStyleSheet("""
+                QPushButton#ExpandedMinimizeBtn {
+                    background-color: rgba(20, 24, 38, 0.70);
+                    border: 1px solid rgba(255, 255, 255, 0.20);
+                    border-radius: 16px;
+                    color: #ffffff;
+                    font-size: 16px;
+                    font-weight: bold;
+                    padding: 0px;
+                }
+                QPushButton#ExpandedMinimizeBtn:hover {
+                    color: #ffffff;
+                    background-color: rgba(255, 255, 255, 0.22);
+                    border: 1px solid rgba(255, 255, 255, 0.65);
+                }
+                QPushButton#ExpandedMinimizeBtn:pressed {
+                    background-color: rgba(255, 255, 255, 0.32);
+                    color: #ffffff;
+                }
+            """)
+
         if hasattr(self, 'btn_close') and self.btn_close:
             self.btn_close.setStyleSheet(f"""
                 QPushButton#ExpandedCloseBtn {{
@@ -2936,7 +2870,6 @@ class ExpandedPageView(QWidget):
                 pass
 
         self._apply_sort_combo_style()
-        self._update_view_mode_buttons()
         self._apply_np_lyrics_visibility()
 
 
@@ -3461,9 +3394,6 @@ class ExpandedPageView(QWidget):
         else:
             self.refresh_library_views()
 
-    def set_library_view_mode(self, mode: str) -> None:
-        pass
-
     def _scroll_library_to_top(self) -> None:
         """Desplaza la vista de biblioteca hacia el inicio."""
         if hasattr(self, 'scroll_lib') and self.scroll_lib:
@@ -3609,9 +3539,6 @@ class ExpandedPageView(QWidget):
             """)
             QTimer.singleShot(1800, lambda w=target_widget, s=orig_sheet: w.setStyleSheet(s) if w else None)
 
-    def _update_view_mode_buttons(self) -> None:
-        pass
-
     def _apply_sort_combo_style(self) -> None:
         if not hasattr(self, 'combo_sort') or not self.combo_sort:
             return
@@ -3705,6 +3632,8 @@ class ExpandedPageView(QWidget):
             self.floating_lib_nav.reposition()
         if getattr(self, '_dirty', False):
             self.update_playlist_ui(self.playlist, self.current_index, is_filtered_view=(getattr(self, 'active_filter_mode', 'all') != 'all'), show_recents=False)
+        if self._pending_lyrics_meta is not None:
+            self._flush_pending_lyrics()
 
     def _reposition_close_button(self) -> None:
         if hasattr(self, "btn_close") and self.btn_close and hasattr(self, "center_area") and self.center_area:
@@ -3713,6 +3642,11 @@ class ExpandedPageView(QWidget):
             y = 16
             self.btn_close.move(max(0, x), y)
             self.btn_close.raise_()
+            if hasattr(self, "btn_minimize") and self.btn_minimize:
+                min_w = self.btn_minimize.width()
+                min_x = x - min_w - 8
+                self.btn_minimize.move(max(0, min_x), y)
+                self.btn_minimize.raise_()
 
     def update_playlist_ui(
         self,
@@ -3779,6 +3713,7 @@ class ExpandedPageView(QWidget):
                     w.deleteLater()
 
             self.queue_list_widget.clear()
+            self._last_highlighted_queue_row = -1
 
             if not playlist:
                 empty_lbl = QLabel("♥ No hay canciones para mostrar aquí aún.\nUsa el buscador o añade canciones a la lista.", self.songs_grid_widget)
@@ -3984,6 +3919,17 @@ class ExpandedPageView(QWidget):
             pix = get_cached_pixmap(effective_art, 1200, 760) if effective_art else None
             self.artwork_ekg_widget.set_album_art(pix, art_path=effective_art)
 
+    def _flush_pending_lyrics(self) -> None:
+        meta = self._pending_lyrics_meta
+        if meta is None:
+            return
+        self._pending_lyrics_meta = None
+        if hasattr(self, 'lyrics_display_widget') and self.lyrics_display_widget:
+            try:
+                self.lyrics_display_widget.load_lyrics_for_track(meta)
+            except Exception as e:
+                print(f"[ExpandedPage] Error cargando letras: {e}")
+
     def update_metadata(self, metadata: dict, current_index: int = 0) -> None:
         self.current_metadata = metadata
         self.current_index = current_index
@@ -3996,39 +3942,46 @@ class ExpandedPageView(QWidget):
         if hasattr(self, 'np_song_album') and self.np_song_album:
             self.np_song_album.setText(f"💽 {album}" if album else "")
 
-        # Destacar la canción activa en la lista queue_list_widget
-        clean_accent = self.accent_color.split(';')[0].strip() if self.accent_color else "#ff1744"
-        for i in range(self.queue_list_widget.count()):
-            item = self.queue_list_widget.item(i)
-            item_idx = item.data(Qt.ItemDataRole.UserRole)
-            if item_idx == current_index:
-                self.queue_list_widget.setCurrentRow(i)
+        # Destacar la canción activa en O(1) amortizado sin repintar cada fila de la cola
+        q_count = self.queue_list_widget.count()
+        prev_row = self._last_highlighted_queue_row
+        if 0 <= prev_row < q_count:
+            prev_item = self.queue_list_widget.item(prev_row)
+            if prev_item is not None:
+                prev_font = prev_item.font()
+                if prev_font.bold():
+                    prev_font.setBold(False)
+                    prev_item.setFont(prev_font)
+                prev_item.setSelected(False)
+
+        target_row = -1
+        if 0 <= current_index < q_count:
+            cand = self.queue_list_widget.item(current_index)
+            if cand is not None and cand.data(Qt.ItemDataRole.UserRole) == current_index:
+                target_row = current_index
+        if target_row < 0:
+            for i in range(q_count):
+                item = self.queue_list_widget.item(i)
+                if item is not None and item.data(Qt.ItemDataRole.UserRole) == current_index:
+                    target_row = i
+                    break
+
+        if target_row >= 0:
+            item = self.queue_list_widget.item(target_row)
+            if item is not None:
+                self.queue_list_widget.setCurrentRow(target_row)
                 item.setSelected(True)
                 font = item.font()
-                font.setBold(True)
-                item.setFont(font)
+                if not font.bold():
+                    font.setBold(True)
+                    item.setFont(font)
                 item.setForeground(QColor("#ffffff"))
-            else:
-                font = item.font()
-                font.setBold(False)
-                item.setFont(font)
-                item.setForeground(QColor("#ffffff"))
+        self._last_highlighted_queue_row = target_row
 
-        effective_art, media_type = resolve_now_playing_art(
-            metadata,
-            self.custom_inner_image,
-            self.inner_art_mode
-        )
-        if hasattr(self, 'artwork_ekg_widget') and self.artwork_ekg_widget:
-            self.artwork_ekg_widget.always_play = (self.inner_art_mode == "custom_always")
-        pix = get_cached_pixmap(effective_art, 1200, 760) if effective_art else None
-        self.apply_album_art(pix, art_path=effective_art)
-
-        if hasattr(self, 'lyrics_display_widget') and self.lyrics_display_widget:
-            try:
-                self.lyrics_display_widget.load_lyrics_for_track(metadata)
-            except Exception as e:
-                print(f"[ExpandedPage] Error cargando letras: {e}")
+        # Diferir la búsqueda de letras para no frenar cambios rápidos (y solo lanzar si Expandido está visible)
+        self._pending_lyrics_meta = metadata
+        if self.isVisible():
+            self._lyrics_debounce_timer.start()
 
     def apply_album_art(self, pixmap: Optional[QPixmap], art_path: str = "") -> None:
         """Aplica la carátula, sincroniza los colores de las letras y actualiza la luminancia de la vista."""
@@ -4275,7 +4228,3 @@ class ExpandedPageView(QWidget):
             self.lbl_songs_title.setText(f"📚 Todas tus canciones ({total_songs})")
             self.update_playlist_ui(self.playlist, self.current_index, is_filtered_view=False, show_recents=False)
 
-    def _on_queue_item_double_clicked(self, item: QListWidgetItem) -> None:
-        idx = item.data(Qt.ItemDataRole.UserRole)
-        if idx is not None:
-            self.play_track_requested.emit(idx)

@@ -132,26 +132,27 @@ Mediante el módulo [`ui/font_manager.py`](ui/font_manager.py), cada modo puede 
 
 ## ⌨️ Atajos de Teclado y Controles Multimedia
 
-Optimizado para responder a las **teclas multimedia de hardware y combinaciones Fn (`Fn + F5..F8`)** emitidas por teclados gamer y multimedia, funcionando en segundo plano sin interferir con otras aplicaciones:
+Las teclas multimedia y controles de dispositivos se **detectan y conectan automáticamente** con el sistema operativo y la app sin mapeos manuales por teclado (`F5..F12` eliminados):
 
-| Control / Tecla | Código / Modificador | Acción Ejecutada |
+* **Linux (MPRIS2 vía D-Bus):** Conexión automática con teclas multimedia del teclado/laptop, botones de auriculares Bluetooth (AVRCP) y applets del escritorio (KDE Plasma, GNOME, Waybar).
+* **Windows 10/11 (SMTC):** Conexión automática con el flyout multimedia del sistema, teclas multimedia estándar y dispositivos externos.
+* **Volumen del Dispositivo:** Las teclas físicas de volumen (`VolumeUp` / `VolumeDown` / `VolumeMute`) quedan libres para el mezclador nativo del sistema operativo sin interferencia ni doble salto de volumen.
+* **Respaldo Qt Automático:** Si el entorno de escritorio no enruta teclas multimedia por MPRIS2/SMTC, la app detecta directamente los códigos estándar del sistema (`Key_MediaPlay`, `Key_MediaPause`, `Key_MediaTogglePlayPause`, `Key_MediaNext`, `Key_MediaPrevious`, `Key_MediaStop`, `Key_AudioForward`, `Key_AudioRewind`, `Key_AudioRepeat`, `Key_AudioRandomPlay`, `Key_LaunchMedia`) con deduplicación automática entre SO y Qt.
+
+| Control / Atajo | Alcance | Acción Ejecutada |
 | :--- | :--- | :--- |
-| **`Fn + F7`** (o ⏯️ Play-Pause) | `Key_MediaPlay` / `MediaTogglePlayPause` | **Reproducir / Pausar (alternar)** |
-| **`Fn + F8`** (o ⏭️ Next) | `Key_MediaNext` | **Pista Siguiente** |
-| **`Fn + F6`** (o ⏮️ Previous) | `Key_MediaPrevious` | **Pista Anterior** |
-| **`Fn + F5`** (o ⏹️ Stop) | `Key_MediaStop` | **Detener Reproducción** |
-| **Rueda / Dial / Roller de Volumen** | `Key_VolumeUp` / `Key_VolumeDown` | **Ajustar Volumen (±5%)** |
-| **Click en Dial / Botón Mute** | `Key_VolumeMute` | **Silenciar / Restaurar Volumen** |
-| **`Espacio`** | `Key_Space` | **Play / Pause** *(con ventana enfocada)* |
-| **`Ctrl + Flecha Derecha`** | `Ctrl + Right` | **Avance rápido (+5s)** |
-| **`Ctrl + Flecha Izquierda`** | `Ctrl + Left` | **Retroceso rápido (-5s)** |
-| **`Ctrl + L` / `Ctrl + U`** | `Ctrl + L` / `Ctrl + U` | **🔗 Agregar / Descargar Link de YouTube o Spotify** |
-| **`Ctrl + F`** | `Ctrl + F` | **Marcar / Desmarcar Canción como Favorita** |
-| **`Ctrl + B`** | `Ctrl + B` | **Cambiar Fondo de Pantalla Inmediatamente** |
-| **`Ctrl + T`** | `Ctrl + T` | **Alternar Modo Siempre Visible (*Always on Top*)** |
-| **`Ctrl + C`** | `Ctrl + C` | **Alternar Modo (*Pequeño / Compacto / Expandido*)** |
-| **`Ctrl + H` / `F12` / `Esc`** | `Ctrl + H` / `F12` / `Esc` | **Mostrar / Ocultar en Bandeja del Sistema** |
-| **`Ctrl + O`** | `Ctrl + O` | **Abrir Selector de Carpeta de Música** |
+| **Teclas Multimedia del Hardware / Bluetooth** | Global (SO: MPRIS2 / SMTC) + Respaldo Qt | **Play / Pause / Next / Previous / Stop / Repeat / Shuffle** *(detección automática)* |
+| **Rueda / Teclas de Volumen del Dispositivo** | Sistema Operativo | **Volumen maestro del dispositivo** *(sin intercepción manual en la app)* |
+| **`Espacio`** | Ventana enfocada *(fuera de texto)* | **Play / Pause** |
+| **`Ctrl + Flecha Derecha`** | Ventana enfocada *(fuera de texto)* | **Avance rápido (+5s)** |
+| **`Ctrl + Flecha Izquierda`** | Ventana enfocada *(fuera de texto)* | **Retroceso rápido (-5s)** |
+| **`Ctrl + L` / `Ctrl + U`** | Ventana enfocada *(fuera de texto)* | **🔗 Agregar / Descargar Link de YouTube o Spotify** |
+| **`Ctrl + F`** | Ventana enfocada *(fuera de texto)* | **Marcar / Desmarcar Canción como Favorita** |
+| **`Ctrl + B`** | Ventana enfocada *(fuera de texto)* | **Cambiar Fondo de Pantalla Inmediatamente** |
+| **`Ctrl + T`** | Ventana enfocada *(fuera de texto)* | **Alternar Modo Siempre Visible (*Always on Top*)** |
+| **`Ctrl + C`** | Ventana enfocada *(fuera de texto)* | **Alternar Modo (*Pequeño / Compacto / Expandido*)** |
+| **`Ctrl + H` / `Esc`** | Ventana enfocada | **Mostrar / Ocultar en Bandeja del Sistema** *(`Esc` solo en modo flotante)* |
+| **`Ctrl + O`** | Ventana enfocada | **Abrir Selector de Carpeta de Música** |
 
 ---
 

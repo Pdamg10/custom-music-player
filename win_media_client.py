@@ -7,7 +7,7 @@ import sys
 import urllib.parse
 from typing import Any, Dict, Optional
 
-from PyQt6.QtCore import QMetaObject, QObject, QThread, QTimer, Qt, pyqtSignal, pyqtSlot
+from PyQt6.QtCore import QMetaObject, QObject, QThread, QTimer, Qt, Q_ARG, pyqtSignal, pyqtSlot
 
 HAS_WINSDK = False
 try:
@@ -324,6 +324,10 @@ class WindowsMediaServer(QObject):
         self.engine.volume_changed.connect(self._on_volume_changed)
         if hasattr(self.engine, "position_changed"):
             self.engine.position_changed.connect(self._on_position_changed)
+        if hasattr(self.engine, "loop_status_changed"):
+            self.engine.loop_status_changed.connect(self._on_loop_changed)
+        if hasattr(self.engine, "shuffle_status_changed"):
+            self.engine.shuffle_status_changed.connect(self._on_shuffle_changed)
 
         if sys.platform == "win32":
             QTimer.singleShot(50, self._deferred_init)
@@ -342,12 +346,24 @@ class WindowsMediaServer(QObject):
         if self._is_initialized or self.smtc is not None:
             return
         self._init_smtc()
-        if self._pending_metadata:
-            self._on_metadata_changed(self._pending_metadata)
-            self._pending_metadata = None
-        if self._pending_status:
-            self._on_status_changed(self._pending_status)
-            self._pending_status = None
+        if not self.smtc:
+            return
+
+        # Sincronizar estado inicial automáticamente incluso si AudioEngine cargó antes de SMTC
+        initial_meta = self._pending_metadata or getattr(self.engine, "current_metadata", None)
+        self._pending_metadata = None
+        if initial_meta:
+            self._on_metadata_changed(initial_meta)
+
+        initial_status = self._pending_status
+        if not initial_status and hasattr(self.engine, "get_playback_status"):
+            initial_status = self.engine.get_playback_status()
+        self._pending_status = None
+        if initial_status:
+            self._on_status_changed(initial_status)
+
+        self._on_loop_changed(str(getattr(self.engine, "loop_status", "None") or "None"))
+        self._on_shuffle_changed(bool(getattr(self.engine, "is_shuffle", False)))
 
     def _init_smtc(self) -> None:
         if sys.platform != "win32":
@@ -370,8 +386,27 @@ class WindowsMediaServer(QObject):
                 self.smtc.is_next_enabled = True
                 self.smtc.is_previous_enabled = True
                 self.smtc.is_stop_enabled = True
+                if hasattr(self.smtc, "is_fast_forward_enabled"):
+                    self.smtc.is_fast_forward_enabled = True
+                if hasattr(self.smtc, "is_rewind_enabled"):
+                    self.smtc.is_rewind_enabled = True
                 self.smtc.is_enabled = True
                 self.smtc.add_button_pressed(self._on_button_pressed)
+                if hasattr(self.smtc, "add_playback_position_change_requested"):
+                    try:
+                        self.smtc.add_playback_position_change_requested(self._on_position_change_requested)
+                    except Exception:
+                        pass
+                if hasattr(self.smtc, "add_shuffle_enabled_change_requested"):
+                    try:
+                        self.smtc.add_shuffle_enabled_change_requested(self._on_shuffle_change_requested)
+                    except Exception:
+                        pass
+                if hasattr(self.smtc, "add_auto_repeat_mode_change_requested"):
+                    try:
+                        self.smtc.add_auto_repeat_mode_change_requested(self._on_auto_repeat_change_requested)
+                    except Exception:
+                        pass
                 self.display_updater = self.smtc.display_updater
                 self._is_initialized = True
                 print("[WindowsMediaServer] SMTC inicializado exitosamente mediante ISystemMediaTransportControlsInterop.")
@@ -380,6 +415,18 @@ class WindowsMediaServer(QObject):
         except Exception as e:
             print(f"[WindowsMediaServer] Advertencia: Error inicializando SMTC en Windows: {e}")
 
+    def _invoke_media_action(self, action: str) -> None:
+        if hasattr(self.engine, "dispatch_media_action"):
+            QMetaObject.invokeMethod(
+                self.engine,
+                "dispatch_media_action",
+                Qt.ConnectionType.QueuedConnection,
+                Q_ARG(str, action),
+                Q_ARG(str, "os"),
+            )
+        else:
+            QMetaObject.invokeMethod(self.engine, action, Qt.ConnectionType.QueuedConnection)
+
     def _on_button_pressed(self, sender: Any, args: Any) -> None:
         try:
             import winsdk.windows.media as wmedia
@@ -387,19 +434,94 @@ class WindowsMediaServer(QObject):
             btn_enum = wmedia.SystemMediaTransportControlsButton
 
             if btn == btn_enum.PLAY:
-                QMetaObject.invokeMethod(self.engine, "play", Qt.ConnectionType.QueuedConnection)
+                self._invoke_media_action("play")
             elif btn == btn_enum.PAUSE:
-                QMetaObject.invokeMethod(self.engine, "pause", Qt.ConnectionType.QueuedConnection)
+                self._invoke_media_action("pause")
             elif btn == btn_enum.PLAY_PAUSE:
-                QMetaObject.invokeMethod(self.engine, "play_pause", Qt.ConnectionType.QueuedConnection)
+                self._invoke_media_action("play_pause")
             elif btn == btn_enum.NEXT:
-                QMetaObject.invokeMethod(self.engine, "next", Qt.ConnectionType.QueuedConnection)
+                self._invoke_media_action("next")
             elif btn == btn_enum.PREVIOUS:
-                QMetaObject.invokeMethod(self.engine, "previous", Qt.ConnectionType.QueuedConnection)
+                self._invoke_media_action("previous")
             elif btn == btn_enum.STOP:
-                QMetaObject.invokeMethod(self.engine, "stop", Qt.ConnectionType.QueuedConnection)
+                self._invoke_media_action("stop")
+            elif hasattr(btn_enum, "FAST_FORWARD") and btn == btn_enum.FAST_FORWARD:
+                self._invoke_media_action("fast_forward")
+            elif hasattr(btn_enum, "REWIND") and btn == btn_enum.REWIND:
+                self._invoke_media_action("rewind")
         except Exception as e:
             print(f"[WindowsMediaServer] Error procesando botón en SMTC: {e}")
+
+    def _on_position_change_requested(self, sender: Any, args: Any) -> None:
+        try:
+            pos_ticks = getattr(args.requested_playback_position, "duration", 0)
+            pos_sec = max(0, int(pos_ticks // 10_000_000))
+            QMetaObject.invokeMethod(
+                self.engine,
+                "set_position",
+                Qt.ConnectionType.QueuedConnection,
+                Q_ARG(int, pos_sec),
+            )
+        except Exception as e:
+            print(f"[WindowsMediaServer] Error procesando seek en SMTC: {e}")
+
+    def _on_shuffle_change_requested(self, sender: Any, args: Any) -> None:
+        try:
+            requested = bool(args.requested_shuffle_enabled)
+            QMetaObject.invokeMethod(
+                self.engine,
+                "set_shuffle",
+                Qt.ConnectionType.QueuedConnection,
+                Q_ARG(bool, requested),
+            )
+        except Exception as e:
+            print(f"[WindowsMediaServer] Error procesando shuffle en SMTC: {e}")
+
+    def _on_auto_repeat_change_requested(self, sender: Any, args: Any) -> None:
+        try:
+            import winsdk.windows.media as wmedia
+            mode_enum = wmedia.MediaPlaybackAutoRepeatMode
+            req = args.requested_auto_repeat_mode
+            mode_map = {
+                mode_enum.NONE: "None",
+                mode_enum.LIST: "Playlist",
+                mode_enum.TRACK: "Track",
+            }
+            target = mode_map.get(req, "None")
+            if hasattr(self.engine, "set_loop_status"):
+                QMetaObject.invokeMethod(
+                    self.engine,
+                    "set_loop_status",
+                    Qt.ConnectionType.QueuedConnection,
+                    Q_ARG(str, target),
+                )
+        except Exception as e:
+            print(f"[WindowsMediaServer] Error procesando repeat en SMTC: {e}")
+
+    def _on_loop_changed(self, loop_status: str) -> None:
+        self.loop_status_changed.emit(loop_status)
+        if not self.smtc or not hasattr(self.smtc, "auto_repeat_mode"):
+            return
+        try:
+            import winsdk.windows.media as wmedia
+            mode_enum = wmedia.MediaPlaybackAutoRepeatMode
+            mapped = {
+                "None": mode_enum.NONE,
+                "Playlist": mode_enum.LIST,
+                "Track": mode_enum.TRACK,
+            }.get(loop_status, mode_enum.NONE)
+            self.smtc.auto_repeat_mode = mapped
+        except Exception:
+            pass
+
+    def _on_shuffle_changed(self, is_shuffle: bool) -> None:
+        self.shuffle_status_changed.emit(is_shuffle)
+        if not self.smtc or not hasattr(self.smtc, "shuffle_enabled"):
+            return
+        try:
+            self.smtc.shuffle_enabled = bool(is_shuffle)
+        except Exception:
+            pass
 
     def _on_status_changed(self, status: str) -> None:
         if not self.smtc:
@@ -518,6 +640,3 @@ class WindowsMediaServer(QObject):
             self.smtc = None
             self.display_updater = None
         print("[WindowsMediaServer] SMTC detenido correctamente.")
-
-
-WindowsMediaClient = WindowsMediaServer

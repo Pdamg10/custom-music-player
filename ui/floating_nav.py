@@ -8,9 +8,9 @@ Se ancla automáticamente en la esquina inferior derecha del viewport o contened
 manteniéndose siempre visible y disponible en cualquier punto del scroll.
 """
 
-from typing import Any, Callable, Optional
+from typing import Any, Callable
 
-from PyQt6.QtCore import QEvent, QSize, Qt
+from PyQt6.QtCore import QEvent, Qt
 from PyQt6.QtGui import QColor
 from PyQt6.QtWidgets import (
     QFrame,

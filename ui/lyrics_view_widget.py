@@ -69,14 +69,6 @@ class LyricLineWidget(QLabel):
             self.is_active = active
             self._update_style(self.accent_color)
 
-    def set_romaji_text(self, romaji: Optional[str]) -> None:
-        self.romaji_text = romaji
-        self._update_style()
-
-    def set_translated_text(self, trans: Optional[str]) -> None:
-        self.translated_text = trans
-        self._update_style()
-
     def set_accent_color(self, hex_color: str) -> None:
         if hex_color:
             self.accent_color = hex_color
@@ -294,6 +286,7 @@ class LyricsDisplayWidget(QWidget):
         self._is_manual_scrolling: bool = False
         self.fetcher_thread: Optional[LyricsFetcherThread] = None
         self.translation_worker: Optional[LyricsTranslationWorker] = None
+        self._retiring_fetchers: set = set()
         self._retiring_workers: set = set()
         self.current_meta: dict = {}
         self._current_loaded_track_id: str = ""
@@ -613,23 +606,33 @@ class LyricsDisplayWidget(QWidget):
         if hasattr(self, "scroll_animation") and self.scroll_animation.state() == QPropertyAnimation.State.Running:
             self.scroll_animation.stop()
 
-        # Cancelar hilo previo si sigue activo
+        # Retirar hilo previo de forma asíncrona (cero wait() bloqueante en el hilo de UI)
         if self.fetcher_thread is not None:
+            old_fetcher = self.fetcher_thread
+            self.fetcher_thread = None
             try:
-                if not sip.isdeleted(self.fetcher_thread) and self.fetcher_thread.isRunning():
+                if not sip.isdeleted(old_fetcher):
                     try:
-                        self.fetcher_thread.lyrics_loaded.disconnect()
+                        old_fetcher.lyrics_loaded.disconnect()
                     except Exception:
                         pass
                     try:
-                        self.fetcher_thread.lyrics_not_found.disconnect()
+                        old_fetcher.lyrics_not_found.disconnect()
                     except Exception:
                         pass
-                    self.fetcher_thread.quit()
-                    self.fetcher_thread.wait(200)
+                    if old_fetcher.isRunning():
+                        self._retiring_fetchers.add(old_fetcher)
+                        try:
+                            old_fetcher.finished.connect(
+                                lambda f=old_fetcher: (self._retiring_fetchers.discard(f), f.deleteLater() if not sip.isdeleted(f) else None)
+                            )
+                        except Exception:
+                            pass
+                        old_fetcher.quit()
+                    else:
+                        old_fetcher.deleteLater()
             except Exception:
                 pass
-            self.fetcher_thread = None
 
         # Cancelar worker de traducción previo
         self._cleanup_translation_worker()
@@ -1001,9 +1004,6 @@ class LyricsDisplayWidget(QWidget):
                 worker.deleteLater()
         except (RuntimeError, Exception):
             pass
-
-    def _on_retiring_worker_finished(self, worker: LyricsTranslationWorker) -> None:
-        self._on_translation_worker_finished(worker)
 
     def _get_current_track_id(self, meta: Optional[dict] = None) -> str:
         from database_manager import compute_canonical_track_id

@@ -1,5 +1,4 @@
 import os
-import urllib.parse
 from copy import deepcopy
 from typing import List, Optional, Dict, Any
 from PyQt6.QtCore import Qt, pyqtSignal, QRectF, QStandardPaths
@@ -834,7 +833,7 @@ class PersonalizationDialog(QDialog):
         font_select_row = QHBoxLayout()
         font_select_row.setSpacing(10)
 
-        from ui.font_manager import discover_available_fonts, load_custom_font
+        from ui.font_manager import discover_available_fonts
         self.available_font_families, self.font_path_map = discover_available_fonts()
 
         self.combo_font = QComboBox(self.sec_font_box)

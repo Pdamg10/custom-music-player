@@ -7,14 +7,8 @@ HEART_ICON_PATH = os.path.join(CONFIG_DIR, "heart_knob.png")
 CIRCLE_ICON_PATH = os.path.join(CONFIG_DIR, "circle_knob.png")
 
 # =====================================================================
-# DESIGN SYSTEM TOKENS (Radii, Dimensions & Spacing)
+# DESIGN SYSTEM TOKENS (Dimensions)
 # =====================================================================
-WINDOW_RADIUS = 22
-CARD_RADIUS = 14
-BUTTON_RADIUS = 12
-ARTWORK_RADIUS = 14
-CONTROL_RADIUS = 16
-
 NORMAL_WIDTH = 350
 NORMAL_HEIGHT = 430
 
