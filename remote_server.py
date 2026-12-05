@@ -377,8 +377,12 @@ class RemoteConnectServer(QObject):
         except Exception as e:
             print(f"[RemoteServer] Error conectando señales de AudioEngine: {e}")
 
+    def _has_ws_clients(self) -> bool:
+        with self._ws_lock:
+            return bool(self._ws_clients)
+
     def _on_engine_state_changed(self, *args: Any) -> None:
-        if not self._running or not self._loop:
+        if not self._running or not self._loop or not self._has_ws_clients():
             return
         payload = {
             "type": "playback_update",
@@ -387,7 +391,7 @@ class RemoteConnectServer(QObject):
         self._schedule_broadcast(payload)
 
     def _on_engine_playlist_changed(self, *args: Any) -> None:
-        if not self._running or not self._loop:
+        if not self._running or not self._loop or not self._has_ws_clients():
             return
         payload = {
             "type": "state_snapshot",
@@ -396,7 +400,7 @@ class RemoteConnectServer(QObject):
         self._schedule_broadcast(payload)
 
     def _on_engine_position_changed(self, pos_sec: int, dur_sec: int) -> None:
-        if not self._running or not self._loop:
+        if not self._running or not self._loop or not self._has_ws_clients():
             return
         now = time.monotonic()
         if now - self._last_pos_broadcast < 1.0:

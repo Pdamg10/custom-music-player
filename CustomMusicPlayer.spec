@@ -13,6 +13,7 @@ a = Analysis(
         'library_manager',
         'audio_engine',
         'config_manager',
+        'performance_profile',
         'lyrics_manager',
         'lyrics_translator',
         'letras_provider',

@@ -1,6 +1,7 @@
 import json
 import os
 import sys
+import threading
 from contextlib import contextmanager
 from copy import deepcopy
 from typing import Any, Optional
@@ -114,6 +115,9 @@ class ConfigManager:
         self._ensure_dir()
         self._batch_depth: int = 0
         self._batch_dirty: bool = False
+        self._save_lock = threading.Lock()
+        self._save_timer: Optional[threading.Timer] = None
+        self._pending_payload: Optional[str] = None
         self.config = self.load()
         if _global_config_instance is None:
             _global_config_instance = self
@@ -201,16 +205,70 @@ class ConfigManager:
             print(f"[ConfigManager] Error cargando configuración: {e}")
             return deepcopy(DEFAULT_CONFIG)
 
+    def _write_payload_atomic(self, payload: str) -> None:
+        tmp_path = f"{CONFIG_FILE}.tmp.{os.getpid()}"
+        try:
+            with open(tmp_path, "w", encoding="utf-8") as f:
+                f.write(payload)
+            os.replace(tmp_path, CONFIG_FILE)
+        except OSError as e:
+            print(f"[ConfigManager] Error guardando configuración: {e}")
+            try:
+                if os.path.exists(tmp_path):
+                    os.remove(tmp_path)
+            except OSError:
+                pass
+
+    def _async_save_worker(self) -> None:
+        with self._save_lock:
+            self._save_timer = None
+            payload = self._pending_payload
+            self._pending_payload = None
+        if payload is not None:
+            self._write_payload_atomic(payload)
+
     def save(self, force: bool = False):
         if self._batch_depth > 0 and not force:
             self._batch_dirty = True
             return
         try:
-            with open(CONFIG_FILE, "w", encoding="utf-8") as f:
-                json.dump(self.config, f, indent=2, ensure_ascii=False)
-            self._batch_dirty = False
-        except OSError as e:
-            print(f"[ConfigManager] Error guardando configuración: {e}")
+            payload = json.dumps(self.config, indent=2, ensure_ascii=False)
+        except Exception as e:
+            print(f"[ConfigManager] Error serializando configuración: {e}")
+            return
+
+        self._batch_dirty = False
+        if force:
+            with self._save_lock:
+                if self._save_timer is not None:
+                    self._save_timer.cancel()
+                    self._save_timer = None
+                self._pending_payload = None
+            self._write_payload_atomic(payload)
+            return
+
+        # Coalesced async write (~350ms) para no bloquear el hilo GUI en cambios de pista/volumen/ventana
+        with self._save_lock:
+            self._pending_payload = payload
+            if self._save_timer is not None:
+                self._save_timer.cancel()
+            timer = threading.Timer(0.35, self._async_save_worker)
+            timer.daemon = True
+            self._save_timer = timer
+            timer.start()
+
+    def flush(self) -> None:
+        """Persiste inmediatamente cualquier escritura pendiente en disco (llamar al cerrar la app)."""
+        with self._save_lock:
+            if self._save_timer is not None:
+                self._save_timer.cancel()
+                self._save_timer = None
+            payload = self._pending_payload
+            self._pending_payload = None
+        if payload is not None:
+            self._write_payload_atomic(payload)
+        elif self._batch_dirty:
+            self.save(force=True)
 
     @contextmanager
     def batch(self):

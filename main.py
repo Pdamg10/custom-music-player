@@ -108,6 +108,10 @@ def main():
             except Exception:
                 pass
         audio_engine.shutdown()
+        try:
+            config.flush()
+        except Exception:
+            pass
 
     app.aboutToQuit.connect(_cleanup)
 

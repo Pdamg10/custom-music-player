@@ -24,23 +24,27 @@ from ui.expanded_view import ExpandedPageView, create_heart_path, format_time_st
 from ui.image_cache import (
     get_cached_pixmap,
     resolve_now_playing_art, clean_art_path,
-    is_video_file
+    is_video_file, is_gif_file
 )
 from ui.y2k_volume_slider import Y2KVolumeSlider
 from ui.seek_slider import SeekSlider
 from ui.icon_manager import set_button_icon, get_volume_icon_name
 from audio_engine import AudioEngine
 from config_manager import ConfigManager
+from performance_profile import get_performance_profile
 
 class WaveformVisualizerWidget(QWidget):
     """Widget de barras verticales de ecualizador de alta densidad que se mueven al ritmo de la música."""
     def __init__(self, bar_count: int = 38, accent_color: str = "#ff1744", height: int = 24, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
-        self.bar_count = bar_count
+        self._perf = get_performance_profile()
+        self.bar_count = min(bar_count, 24) if self._perf.is_low_resource else bar_count
         self.accent_color = accent_color
         self.is_playing: bool = False
-        self.bar_heights: List[float] = [0.06] * bar_count
-        self.target_heights: List[float] = [random.uniform(0.15, 0.95) for _ in range(bar_count)]
+        self._suspended: bool = False
+        self._throttled: bool = False
+        self.bar_heights: List[float] = [0.06] * self.bar_count
+        self.target_heights: List[float] = [random.uniform(0.15, 0.95) for _ in range(self.bar_count)]
         self._phase: float = random.uniform(0.0, 10.0)
 
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
@@ -48,17 +52,43 @@ class WaveformVisualizerWidget(QWidget):
         self.setFixedHeight(height)
 
         self.timer = QTimer(self)
-        self.timer.setInterval(35)
+        self.timer.setInterval(self._perf.visualizer_interval_ms)
         self.timer.timeout.connect(self._animate_bars)
 
-    def set_playing(self, playing: bool) -> None:
-        self.is_playing = bool(playing)
-        if self.is_playing:
+    def _sync_timer(self) -> None:
+        can_run = (not self._suspended) and self.isVisible()
+        if can_run and (self.is_playing or any(h > 0.06 for h in self.bar_heights)):
+            iv = self._perf.visualizer_bg_interval_ms if self._throttled else self._perf.visualizer_interval_ms
+            if self.timer.interval() != iv:
+                self.timer.setInterval(iv)
             if not self.timer.isActive():
                 self.timer.start()
         else:
-            if not self.timer.isActive():
-                self.timer.start()  # Allow smooth decay animation to resting baseline
+            if self.timer.isActive():
+                self.timer.stop()
+
+    def set_suspended(self, suspended: bool) -> None:
+        self._suspended = bool(suspended)
+        self._sync_timer()
+
+    def set_throttled(self, throttled: bool) -> None:
+        self._throttled = bool(throttled)
+        iv = self._perf.visualizer_bg_interval_ms if self._throttled else self._perf.visualizer_interval_ms
+        if self.timer.interval() != iv:
+            self.timer.setInterval(iv)
+
+    def showEvent(self, event: Any) -> None:
+        super().showEvent(event)
+        self._sync_timer()
+
+    def hideEvent(self, event: Any) -> None:
+        super().hideEvent(event)
+        if self.timer.isActive():
+            self.timer.stop()
+
+    def set_playing(self, playing: bool) -> None:
+        self.is_playing = bool(playing)
+        self._sync_timer()
 
     def set_accent_color(self, hex_color: str) -> None:
         if hex_color:
@@ -66,6 +96,10 @@ class WaveformVisualizerWidget(QWidget):
             self.update()
 
     def _animate_bars(self) -> None:
+        if self._suspended or not self.isVisible():
+            if self.timer.isActive():
+                self.timer.stop()
+            return
         import math
         if not self.is_playing:
             all_at_rest = True
@@ -141,8 +175,11 @@ class HeadphoneEKGWidget(QWidget):
         cover_shape: str = "rounded",
     ) -> None:
         super().__init__(parent)
+        self._perf = get_performance_profile()
         self.is_playing: bool = False
-        self.bar_count = 38
+        self._suspended: bool = False
+        self._throttled: bool = False
+        self.bar_count = 24 if self._perf.is_low_resource else 38
         self.bar_heights: List[float] = [0.06] * self.bar_count
         self.target_heights: List[float] = [random.uniform(0.15, 0.95) for _ in range(self.bar_count)]
         self._phase: float = 0.0
@@ -170,7 +207,56 @@ class HeadphoneEKGWidget(QWidget):
 
         self.timer = QTimer(self)
         self.timer.timeout.connect(self._animate_bars)
-        self.timer.setInterval(35)
+        self.timer.setInterval(self._perf.visualizer_interval_ms)
+
+    def _sync_media_and_timer(self) -> None:
+        can_run = (not self._suspended) and self.isVisible()
+        always_play = (self.art_mode == "custom_always")
+        want_media = can_run and (self.is_playing or always_play)
+
+        if hasattr(self, '_gif_movie') and self._gif_movie:
+            self._gif_movie.setPaused(not want_media)
+        if hasattr(self, '_video_player') and self._video_player:
+            if want_media:
+                if self._video_player.playbackState() != QMediaPlayer.PlaybackState.PlayingState:
+                    self._video_player.play()
+            else:
+                if self._video_player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
+                    self._video_player.pause()
+
+        if can_run and (self.is_playing or any(h > 0.05 for h in self.bar_heights)):
+            iv = self._perf.visualizer_bg_interval_ms if self._throttled else self._perf.visualizer_interval_ms
+            if self.timer.interval() != iv:
+                self.timer.setInterval(iv)
+            if not self.timer.isActive():
+                self.timer.start()
+        else:
+            if self.timer.isActive():
+                self.timer.stop()
+
+    def set_suspended(self, suspended: bool) -> None:
+        self._suspended = bool(suspended)
+        self._sync_media_and_timer()
+
+    def set_throttled(self, throttled: bool) -> None:
+        self._throttled = bool(throttled)
+        iv = self._perf.visualizer_bg_interval_ms if self._throttled else self._perf.visualizer_interval_ms
+        if self.timer.interval() != iv:
+            self.timer.setInterval(iv)
+
+    def showEvent(self, event: Any) -> None:
+        super().showEvent(event)
+        self._sync_media_and_timer()
+
+    def hideEvent(self, event: Any) -> None:
+        super().hideEvent(event)
+        if self.timer.isActive():
+            self.timer.stop()
+        if hasattr(self, '_gif_movie') and self._gif_movie:
+            self._gif_movie.setPaused(True)
+        if hasattr(self, '_video_player') and self._video_player:
+            if self._video_player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
+                self._video_player.pause()
 
     def set_cover_shape(self, shape: str) -> None:
         self.cover_shape = shape if shape in ("circle", "rounded", "heart") else "rounded"
@@ -314,12 +400,14 @@ class HeadphoneEKGWidget(QWidget):
         self.update()
 
     def _on_gif_frame(self, frame_num: int) -> None:
+        if self._suspended or not self.isVisible():
+            return
         if hasattr(self, '_gif_movie') and self._gif_movie:
             self.album_art_pixmap = self._gif_movie.currentPixmap()
             self.update()
 
     def _on_video_frame(self, frame: Any) -> None:
-        if not self.isVisible():
+        if self._suspended or not self.isVisible():
             return
         if not hasattr(self, '_video_player') or self._video_player is None:
             return
@@ -327,7 +415,7 @@ class HeadphoneEKGWidget(QWidget):
             return
         import time
         now = time.time()
-        min_interval = 0.040  # 25 FPS cap
+        min_interval = self._perf.video_frame_bg_min_interval if self._throttled else self._perf.video_frame_min_interval
         if now - getattr(self, '_last_video_frame_time', 0.0) < min_interval:
             return
         if getattr(self, '_processing_video_frame', False):
@@ -337,8 +425,9 @@ class HeadphoneEKGWidget(QWidget):
         try:
             img = frame.toImage()
             if img is not None and not img.isNull():
-                target_w = max(200, min(self.width(), 500))
-                target_h = max(200, min(self.height(), 500))
+                cap = min(500, self._perf.video_max_dim)
+                target_w = max(180, min(self.width(), cap))
+                target_h = max(180, min(self.height(), cap))
                 if img.width() > target_w or img.height() > target_h:
                     img = img.scaled(target_w, target_h, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.FastTransformation)
                 self.album_art_pixmap = QPixmap.fromImage(img)
@@ -350,23 +439,13 @@ class HeadphoneEKGWidget(QWidget):
 
     def set_playing(self, playing: bool) -> None:
         self.is_playing = bool(playing)
-        always_play = (self.art_mode == "custom_always")
-        if hasattr(self, '_gif_movie') and self._gif_movie:
-            self._gif_movie.setPaused(False if always_play else not self.is_playing)
-        if hasattr(self, '_video_player') and self._video_player:
-            if self.is_playing or always_play:
-                if self._video_player.playbackState() != QMediaPlayer.PlaybackState.PlayingState:
-                    self._video_player.play()
-            else:
-                self._video_player.pause()
-        if self.is_playing:
-            if not self.timer.isActive():
-                self.timer.start()
-        else:
-            if not self.timer.isActive():
-                self.timer.start()  # Allow smooth decay to baseline
+        self._sync_media_and_timer()
 
     def _animate_bars(self) -> None:
+        if self._suspended or not self.isVisible():
+            if self.timer.isActive():
+                self.timer.stop()
+            return
         import math
         if not self.is_playing:
             all_at_rest = True
@@ -501,6 +580,10 @@ class CompactCoverWidget(QWidget):
     """Widget de carátula cuadrada, redonda o corazón con placeholder elegante para Modo Compacto."""
     def __init__(self, size: int = 220, radius: int = 20, accent_color: str = "#ff1744", cover_shape: str = "rounded", parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
+        self._perf = get_performance_profile()
+        self._suspended: bool = False
+        self._throttled: bool = False
+        self.is_playing: bool = False
         self.size_val = size
         self.radius_val = radius
         self.accent_color: str = accent_color
@@ -515,6 +598,39 @@ class CompactCoverWidget(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setStyleSheet("background: transparent;")
         self.setFixedSize(size, size)
+
+    def _sync_media(self) -> None:
+        can_run = (not self._suspended) and self.isVisible()
+        always_play = getattr(self, 'always_play', False)
+        want_media = can_run and (self.is_playing or always_play)
+        if hasattr(self, '_gif_movie') and self._gif_movie:
+            self._gif_movie.setPaused(not want_media)
+        if hasattr(self, '_video_player') and self._video_player:
+            if want_media:
+                if self._video_player.playbackState() != QMediaPlayer.PlaybackState.PlayingState:
+                    self._video_player.play()
+            else:
+                if self._video_player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
+                    self._video_player.pause()
+
+    def set_suspended(self, suspended: bool) -> None:
+        self._suspended = bool(suspended)
+        self._sync_media()
+
+    def set_throttled(self, throttled: bool) -> None:
+        self._throttled = bool(throttled)
+
+    def showEvent(self, event: Any) -> None:
+        super().showEvent(event)
+        self._sync_media()
+
+    def hideEvent(self, event: Any) -> None:
+        super().hideEvent(event)
+        if hasattr(self, '_gif_movie') and self._gif_movie:
+            self._gif_movie.setPaused(True)
+        if hasattr(self, '_video_player') and self._video_player:
+            if self._video_player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
+                self._video_player.pause()
 
     def set_cover_shape(self, shape: str) -> None:
         self.cover_shape = shape if shape in ("circle", "rounded", "heart") else "rounded"
@@ -594,12 +710,14 @@ class CompactCoverWidget(QWidget):
         self.update()
 
     def _on_compact_gif_frame(self, frame_num: int) -> None:
+        if self._suspended or not self.isVisible():
+            return
         if hasattr(self, '_gif_movie') and self._gif_movie:
             self.pixmap = self._gif_movie.currentPixmap()
             self.update()
 
     def _on_compact_video_frame(self, frame: Any) -> None:
-        if not self.isVisible():
+        if self._suspended or not self.isVisible():
             return
         if not hasattr(self, '_video_player') or self._video_player is None:
             return
@@ -607,7 +725,7 @@ class CompactCoverWidget(QWidget):
             return
         import time
         now = time.time()
-        min_interval = 0.040  # 25 FPS cap
+        min_interval = self._perf.video_frame_bg_min_interval if self._throttled else self._perf.video_frame_min_interval
         if now - getattr(self, '_last_video_frame_time', 0.0) < min_interval:
             return
         if getattr(self, '_processing_video_frame', False):
@@ -617,8 +735,9 @@ class CompactCoverWidget(QWidget):
         try:
             img = frame.toImage()
             if img is not None and not img.isNull():
-                target_w = max(200, min(self.width(), 440))
-                target_h = max(200, min(self.height(), 440))
+                cap = min(440, self._perf.video_max_dim)
+                target_w = max(180, min(self.width(), cap))
+                target_h = max(180, min(self.height(), cap))
                 if img.width() > target_w or img.height() > target_h:
                     img = img.scaled(target_w, target_h, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.FastTransformation)
                 self.pixmap = QPixmap.fromImage(img)
@@ -630,15 +749,7 @@ class CompactCoverWidget(QWidget):
 
     def set_playing(self, playing: bool) -> None:
         self.is_playing = bool(playing)
-        always_play = getattr(self, 'always_play', False)
-        if hasattr(self, '_gif_movie') and self._gif_movie:
-            self._gif_movie.setPaused(False if always_play else not self.is_playing)
-        if hasattr(self, '_video_player') and self._video_player:
-            if self.is_playing or always_play:
-                if self._video_player.playbackState() != QMediaPlayer.PlaybackState.PlayingState:
-                    self._video_player.play()
-            else:
-                self._video_player.pause()
+        self._sync_media()
 
     def paintEvent(self, event: Any) -> None:
         p = QPainter(self)
@@ -754,8 +865,11 @@ class BackgroundContainer(QWidget):
             self.fs_watcher.directoryChanged.connect(self._on_directory_changed)
 
         # Timer para animación de transición (Cross-fade)
+        self._perf = get_performance_profile()
+        self._suspended: bool = False
+        self._throttled: bool = False
         self.fade_timer = QTimer(self)
-        self.fade_timer.setInterval(20)  # ~50 FPS
+        self.fade_timer.setInterval(self._perf.fade_interval_ms)
         self.fade_timer.timeout.connect(self._update_transition)
 
         # Timer para el carrusel automático de fondos
@@ -779,6 +893,33 @@ class BackgroundContainer(QWidget):
         self.is_wallpaper_video: bool = False
         self._init_video_subsystem()
 
+    def set_suspended(self, suspended: bool) -> None:
+        suspended = bool(suspended)
+        if self._suspended == suspended:
+            return
+        self._suspended = suspended
+        if self._suspended:
+            if hasattr(self, 'fade_timer') and self.fade_timer.isActive():
+                self.fade_timer.stop()
+            if hasattr(self, 'slideshow_timer') and self.slideshow_timer.isActive():
+                self.slideshow_timer.stop()
+            if hasattr(self, '_bg_gif') and self._bg_gif:
+                self._bg_gif.setPaused(True)
+            if self.video_player and self.video_player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
+                self.video_player.pause()
+        else:
+            if self.is_transitioning and hasattr(self, 'fade_timer') and not self.fade_timer.isActive():
+                self.fade_timer.start()
+            if self.slideshow_enabled and self.background_type == "image" and len(self.images_list) > 1 and not self.slideshow_timer.isActive():
+                self.slideshow_timer.start(self.interval_sec * 1000)
+            if hasattr(self, '_bg_gif') and self._bg_gif:
+                self._bg_gif.setPaused(False)
+            if self.is_video_active and self.video_player and self.video_player.playbackState() != QMediaPlayer.PlaybackState.PlayingState:
+                self.video_player.play()
+
+    def set_throttled(self, throttled: bool) -> None:
+        self._throttled = bool(throttled)
+
     def _init_video_subsystem(self) -> None:
         try:
             self.video_player = QMediaPlayer(self)
@@ -791,7 +932,7 @@ class BackgroundContainer(QWidget):
             print(f"[BackgroundContainer] Error iniciando video: {e}")
 
     def _on_bg_video_frame(self, frame: Any) -> None:
-        if not self.isVisible():
+        if self._suspended or not self.isVisible():
             return
         if not getattr(self, 'is_video_active', False) or getattr(self, 'background_type', '') == "gradient":
             return
@@ -799,7 +940,7 @@ class BackgroundContainer(QWidget):
             return
         import time
         now = time.time()
-        min_interval = 0.040  # 25 FPS cap
+        min_interval = self._perf.video_frame_bg_min_interval if self._throttled else self._perf.video_frame_min_interval
         if now - getattr(self, '_last_bg_video_time', 0.0) < min_interval:
             return
         if getattr(self, '_processing_bg_video_frame', False):
@@ -809,8 +950,9 @@ class BackgroundContainer(QWidget):
         try:
             img = frame.toImage()
             if img is not None and not img.isNull():
-                target_w = max(320, min(self.width(), 960))
-                target_h = max(240, min(self.height(), 960))
+                cap = self._perf.video_max_dim
+                target_w = max(280, min(self.width(), cap))
+                target_h = max(220, min(self.height(), cap))
                 if img.width() > target_w or img.height() > target_h:
                     img = img.scaled(target_w, target_h, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.FastTransformation)
                 self.video_pixmap = QPixmap.fromImage(img)
@@ -866,6 +1008,8 @@ class BackgroundContainer(QWidget):
             self._bg_gif = None
 
     def _on_bg_gif_frame(self, frame_num: int) -> None:
+        if self._suspended or not self.isVisible():
+            return
         if hasattr(self, '_bg_gif') and self._bg_gif:
             self.current_pixmap = self._bg_gif.currentPixmap()
             self._cached_scaled_current = self.current_pixmap
@@ -1061,7 +1205,10 @@ class BackgroundContainer(QWidget):
         return False
 
     def _update_transition(self) -> None:
-        self.fade_progress += 0.04  # Transición en ~500ms
+        if self._suspended or not self.isVisible():
+            self.fade_timer.stop()
+            return
+        self.fade_progress += self._perf.fade_step
         if self.fade_progress >= 1.0:
             self.fade_progress = 1.0
             self.current_pixmap = self.next_pixmap
@@ -1239,15 +1386,23 @@ class FloatingMusicPlayer(QWidget):
         self.custom_inner_image: str = p_cfg.get("custom_inner_image", "")
         self.cover_shape: str = p_cfg.get("cover_shape", "rounded")
         self.brand_name: str = p_cfg.get("brand_name", "RED WORLD")
+        self._perf = get_performance_profile()
         self._handling_mode_change: bool = False
         self._current_applied_font: Optional[str] = None
         self._pending_art_url: str = ""
         self._art_modes_dirty: set = set()
         self._pending_recent_meta: Optional[dict] = None
+        self._ui_suspended: bool = False
+        self._ui_throttled: bool = False
+        self._deferred_metadata: Optional[dict] = None
+        self._deferred_art_refresh: bool = False
+        self._pending_expanded_meta: Optional[tuple] = None
+        self._last_container_qss: str = ""
+        self._last_dynamic_style_key: tuple = ()
 
         self._track_art_timer = QTimer(self)
         self._track_art_timer.setSingleShot(True)
-        self._track_art_timer.setInterval(16)
+        self._track_art_timer.setInterval(self._perf.track_art_debounce_ms)
         self._track_art_timer.timeout.connect(self._flush_pending_album_art)
 
         self._recent_save_timer = QTimer(self)
@@ -1323,7 +1478,7 @@ class FloatingMusicPlayer(QWidget):
     def _get_current_gradient_colors(self) -> List[str]:
         return self._get_button_gradient_colors(self.view_mode)
 
-    def _apply_normal_mode_style(self) -> None:
+    def _apply_normal_mode_style(self, sync_status_buttons: bool = True) -> None:
         p_cfg = self.config.get_personalization("normal")
         clean_accent = (p_cfg.get("accent_color", "#ff1744") or "#ff1744").split(';')[0].strip()
         btn_grad_on = bool(p_cfg.get("btn_gradient_effect", True))
@@ -1362,12 +1517,13 @@ class FloatingMusicPlayer(QWidget):
             set_button_icon(self.btn_next, "next", "#ffffff", 16)
 
         # Sincronizar estados activos/inactivos de shuffle, loop y favorito
-        is_shuffle = bool(getattr(self.mpris, 'shuffle', False) or getattr(self.mpris, 'is_shuffle', False))
-        self.update_shuffle_ui(is_shuffle)
-        loop_st = str(getattr(self.mpris, 'loop_status', 'None'))
-        self.update_loop_ui(loop_st)
-        is_fav = bool(getattr(self, '_current_is_fav', False))
-        self._update_like_ui(is_fav)
+        if sync_status_buttons:
+            is_shuffle = bool(getattr(self.mpris, 'shuffle', False) or getattr(self.mpris, 'is_shuffle', False))
+            self.update_shuffle_ui(is_shuffle)
+            loop_st = str(getattr(self.mpris, 'loop_status', 'None'))
+            self.update_loop_ui(loop_st)
+            is_fav = bool(getattr(self, '_current_is_fav', False))
+            self._update_like_ui(is_fav)
 
         if hasattr(self, 'slider_volume') and self.slider_volume:
             self.slider_volume.set_accent_color(clean_accent, colors if btn_grad_on else [clean_accent, clean_accent])
@@ -1414,7 +1570,7 @@ class FloatingMusicPlayer(QWidget):
                 f"color: #ffffff; background-color: rgba(0, 0, 0, 0.45); padding: 3px 10px; border-radius: 10px; border: 1px solid {clean_accent}; font-weight: bold; font-size: 11px; font-family: '{clean_fam}', 'Sans Serif', sans-serif;"
             )
 
-    def _apply_compact_mode_style(self) -> None:
+    def _apply_compact_mode_style(self, sync_status_buttons: bool = True) -> None:
         p_cfg = self.config.get_personalization("compact")
         clean_accent = (p_cfg.get("accent_color", "#ff1744") or "#ff1744").split(';')[0].strip()
         btn_grad_on = bool(p_cfg.get("btn_gradient_effect", True))
@@ -1448,12 +1604,13 @@ class FloatingMusicPlayer(QWidget):
             self.btn_compact_next.setStyleSheet(glass_ctrl_style)
             set_button_icon(self.btn_compact_next, "next", "#ffffff", 16)
 
-        is_shuffle = bool(getattr(self.mpris, 'shuffle', False) or getattr(self.mpris, 'is_shuffle', False))
-        self.update_shuffle_ui(is_shuffle)
-        loop_st = str(getattr(self.mpris, 'loop_status', 'None'))
-        self.update_loop_ui(loop_st)
-        is_fav = bool(getattr(self, '_current_is_fav', False))
-        self._update_like_ui(is_fav)
+        if sync_status_buttons:
+            is_shuffle = bool(getattr(self.mpris, 'shuffle', False) or getattr(self.mpris, 'is_shuffle', False))
+            self.update_shuffle_ui(is_shuffle)
+            loop_st = str(getattr(self.mpris, 'loop_status', 'None'))
+            self.update_loop_ui(loop_st)
+            is_fav = bool(getattr(self, '_current_is_fav', False))
+            self._update_like_ui(is_fav)
 
         if hasattr(self, 'btn_comp_queue') and self.btn_comp_queue:
             self.btn_comp_queue.setStyleSheet(
@@ -1514,9 +1671,29 @@ class FloatingMusicPlayer(QWidget):
         if hasattr(self, 'expanded_page') and self.expanded_page:
             self.expanded_page.set_accent_color(clean_accent, btn_gradient_effect=btn_grad_on, gradient_colors=colors)
 
+    def _apply_active_mode_dynamic_style(self) -> None:
+        """Actualiza únicamente el estilo de botones del modo ACTIVO en cambios de pista (sin re-pulir QSS global)."""
+        mode = getattr(self, 'view_mode', 'normal')
+        active_p = self.config.get_personalization(mode)
+        active_accent = (active_p.get("accent_color", "#ff1744") or "#ff1744").split(';')[0].strip()
+        active_colors = tuple(self._get_button_gradient_colors(mode))
+        active_grad_on = bool(active_p.get("btn_gradient_effect", True))
+        style_key = (mode, active_accent, active_colors, active_grad_on, bool(getattr(self, 'is_playing', False)))
+        if style_key == getattr(self, '_last_dynamic_style_key', ()):
+            return
+        self._last_dynamic_style_key = style_key
+
+        if mode == "normal":
+            self._apply_normal_mode_style(sync_status_buttons=True)
+        elif mode == "compact":
+            self._apply_compact_mode_style(sync_status_buttons=True)
+        else:
+            self._apply_expanded_mode_style()
+
     def _apply_button_style(self) -> None:
-        self._apply_normal_mode_style()
-        self._apply_compact_mode_style()
+        self._last_dynamic_style_key = ()
+        self._apply_normal_mode_style(sync_status_buttons=False)
+        self._apply_compact_mode_style(sync_status_buttons=False)
         self._apply_expanded_mode_style()
 
         active_p = self.config.get_personalization(self.view_mode)
@@ -1530,7 +1707,8 @@ class FloatingMusicPlayer(QWidget):
             gradient_colors=active_colors,
             font_family=getattr(self, 'font_family', 'Sans Serif')
         )
-        if hasattr(self, 'container') and self.container:
+        if hasattr(self, 'container') and self.container and style_qss != getattr(self, '_last_container_qss', ''):
+            self._last_container_qss = style_qss
             self.container.setStyleSheet(style_qss)
 
         self._update_mode_buttons_styles()
@@ -2222,9 +2400,18 @@ class FloatingMusicPlayer(QWidget):
                 self._apply_floating_geometry()
 
             self._update_mode_buttons_styles()
+            if self.view_mode == "expanded" and getattr(self, '_pending_expanded_meta', None) is not None:
+                exp_meta, exp_idx = self._pending_expanded_meta
+                self._pending_expanded_meta = None
+                if hasattr(self, 'expanded_page') and self.expanded_page:
+                    try:
+                        self.expanded_page.update_metadata(exp_meta, exp_idx)
+                    except Exception as e:
+                        print(f"[PlayerWidget] Error sincronizando metadatos en expanded_page: {e}")
             if self.view_mode in getattr(self, '_art_modes_dirty', set()):
                 self._art_modes_dirty.discard(self.view_mode)
                 self.load_album_art(getattr(self, 'current_art_url', '') or '')
+            self._sync_ui_activity_state()
         finally:
             self._in_apply_mode = False
 
@@ -2684,43 +2871,99 @@ class FloatingMusicPlayer(QWidget):
             if was_visible:
                 self.show()
 
+    def _sync_ui_activity_state(self) -> None:
+        """
+        Gestiona automáticamente la suspensión y reducción de FPS (throttling) de animaciones,
+        marquesinas, GIFs y videos según visibilidad, minimizado, foco de ventana (ej. juegos fullscreen)
+        y aislamiento estricto al modo de vista activo.
+        """
+        is_hidden_or_min = (not self.isVisible()) or self.isMinimized()
+        is_inactive = not self.isActiveWindow()
+        stays_top = bool(getattr(self, 'stays_on_top', False))
+
+        suspended = bool(is_hidden_or_min or (is_inactive and not stays_top))
+        throttled = bool((not suspended) and is_inactive and stays_top)
+
+        was_suspended = getattr(self, '_ui_suspended', False)
+        self._ui_suspended = suspended
+        self._ui_throttled = throttled
+
+        mode = getattr(self, 'view_mode', 'normal')
+        norm_susp = suspended or (mode != "normal")
+        comp_susp = suspended or (mode != "compact")
+        exp_susp = suspended or (mode != "expanded")
+
+        # 1. Fondo principal
+        if hasattr(self, 'container') and self.container:
+            if hasattr(self.container, 'set_suspended'):
+                self.container.set_suspended(suspended)
+            if hasattr(self.container, 'set_throttled'):
+                self.container.set_throttled(throttled)
+
+        # 2. Modo Normal
+        for w_name in ('ekg_bg', 'equalizer', 'title_label', 'artist_label'):
+            w = getattr(self, w_name, None)
+            if w:
+                if hasattr(w, 'set_throttled'):
+                    w.set_throttled(throttled)
+                if hasattr(w, 'set_suspended'):
+                    w.set_suspended(norm_susp)
+
+        # 3. Modo Compacto
+        for w_name in ('compact_art_widget', 'compact_waveform', 'compact_ekg_bg', 'compact_title', 'compact_artist'):
+            w = getattr(self, w_name, None)
+            if w:
+                if hasattr(w, 'set_throttled'):
+                    w.set_throttled(throttled)
+                if hasattr(w, 'set_suspended'):
+                    w.set_suspended(comp_susp)
+
+        # 4. Modo Expandido
+        if hasattr(self, 'expanded_page') and self.expanded_page:
+            if hasattr(self.expanded_page, 'set_throttled'):
+                self.expanded_page.set_throttled(throttled)
+            if hasattr(self.expanded_page, 'set_suspended'):
+                self.expanded_page.set_suspended(exp_susp)
+
+        # 5. Al despertar (ej. volver con Alt+Tab desde un juego o restaurar ventana), sincronizar estado pendiente
+        if was_suspended and not suspended:
+            deferred_meta = getattr(self, '_deferred_metadata', None)
+            deferred_art = getattr(self, '_deferred_art_refresh', False)
+            self._deferred_metadata = None
+            self._deferred_art_refresh = False
+            if deferred_meta is not None:
+                self.update_metadata(deferred_meta)
+            elif deferred_art:
+                self._track_art_timer.start()
+            # Sincronizar barra de progreso actual de inmediato
+            if hasattr(self, 'mpris') and self.mpris and hasattr(self.mpris, 'player'):
+                try:
+                    pos_sec = max(0, int(self.mpris.player.position() // 1000))
+                    dur_sec = self._resolve_duration()
+                    self.update_position(pos_sec, dur_sec)
+                except Exception:
+                    pass
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        self._sync_ui_activity_state()
+
+    def hideEvent(self, event) -> None:
+        super().hideEvent(event)
+        self._sync_ui_activity_state()
+
     def changeEvent(self, event):
-        if event and event.type() == event.Type.WindowStateChange:
-            if not getattr(self, '_handling_mode_change', False) and self.view_mode != "expanded":
-                if self.isMaximized() or self.isFullScreen():
-                    QTimer.singleShot(0, self._restore_floating_mode)
-                elif not self.isMinimized():
-                    self._apply_floating_geometry()
-            if self.isMinimized():
-                # Pausar todos los reproductores de video mientras la ventana esté minimizada para ahorrar CPU y RAM
-                if hasattr(self, 'ekg_bg') and self.ekg_bg and hasattr(self.ekg_bg, '_video_player') and self.ekg_bg._video_player:
-                    self.ekg_bg._video_player.pause()
-                if hasattr(self, 'compact_art_widget') and self.compact_art_widget and hasattr(self.compact_art_widget, '_video_player') and self.compact_art_widget._video_player:
-                    self.compact_art_widget._video_player.pause()
-                if hasattr(self, 'expanded_page') and self.expanded_page and hasattr(self.expanded_page, 'artwork_ekg_widget') and self.expanded_page.artwork_ekg_widget:
-                    if hasattr(self.expanded_page.artwork_ekg_widget, '_video_player') and self.expanded_page.artwork_ekg_widget._video_player:
-                        self.expanded_page.artwork_ekg_widget._video_player.pause()
-                if hasattr(self, 'container') and self.container and hasattr(self.container, 'video_player') and self.container.video_player:
-                    self.container.video_player.pause()
-            else:
-                # Reanudar video de fondo si aplica
-                if hasattr(self, 'container') and self.container and hasattr(self.container, 'video_player') and self.container.video_player:
-                    if getattr(self.container, 'is_video_active', False):
-                        self.container.video_player.play()
-                # Reanudar sólo el reproductor de video del modo activo
-                if self.view_mode == "normal":
-                    if hasattr(self, 'ekg_bg') and self.ekg_bg and hasattr(self.ekg_bg, '_video_player') and self.ekg_bg._video_player:
-                        if getattr(self.ekg_bg, 'is_playing', False) or (getattr(self.ekg_bg, 'art_mode', '') == 'custom_always'):
-                            self.ekg_bg._video_player.play()
-                elif self.view_mode == "compact":
-                    if hasattr(self, 'compact_art_widget') and self.compact_art_widget and hasattr(self.compact_art_widget, '_video_player') and self.compact_art_widget._video_player:
-                        if getattr(self.compact_art_widget, 'is_playing', False) or getattr(self.compact_art_widget, 'always_play', False):
-                            self.compact_art_widget._video_player.play()
-                elif self.view_mode == "expanded":
-                    if hasattr(self, 'expanded_page') and self.expanded_page and hasattr(self.expanded_page, 'artwork_ekg_widget') and self.expanded_page.artwork_ekg_widget:
-                        if hasattr(self.expanded_page.artwork_ekg_widget, '_video_player') and self.expanded_page.artwork_ekg_widget._video_player:
-                            if self.expanded_page.artwork_ekg_widget.is_playing or getattr(self.expanded_page.artwork_ekg_widget, 'always_play', False):
-                                self.expanded_page.artwork_ekg_widget._video_player.play()
+        if event:
+            ev_type = event.type()
+            if ev_type == event.Type.WindowStateChange:
+                if not getattr(self, '_handling_mode_change', False) and self.view_mode != "expanded":
+                    if self.isMaximized() or self.isFullScreen():
+                        QTimer.singleShot(0, self._restore_floating_mode)
+                    elif not self.isMinimized():
+                        self._apply_floating_geometry()
+                self._sync_ui_activity_state()
+            elif ev_type == event.Type.ActivationChange:
+                self._sync_ui_activity_state()
         super().changeEvent(event)
 
     def _restore_floating_mode(self) -> None:
@@ -3066,6 +3309,9 @@ class FloatingMusicPlayer(QWidget):
         self.mpris.set_volume(vol)
 
     def _flush_pending_album_art(self) -> None:
+        if getattr(self, '_ui_suspended', False):
+            self._deferred_art_refresh = True
+            return
         self.load_album_art(self._pending_art_url)
 
     def _flush_pending_recent_track(self) -> None:
@@ -3078,6 +3324,8 @@ class FloatingMusicPlayer(QWidget):
     def update_metadata(self, metadata: dict):
         if not metadata:
             self._track_art_timer.stop()
+            self._deferred_metadata = None
+            self._deferred_art_refresh = False
             self.title_label.setText("Sin reproducción")
             self.artist_label.setText("---")
             self.compact_title.setText("Sin reproducción")
@@ -3091,22 +3339,39 @@ class FloatingMusicPlayer(QWidget):
         art_url = metadata.get("art_url", "")
         self.duration_sec = metadata.get("length_sec", 0)
 
+        if title and title != "Sin reproducción":
+            self._pending_recent_meta = metadata
+            self._recent_save_timer.start()
+
+        # Si la ventana está oculta, minimizada o detrás de un juego fullscreen:
+        # diferir todo el trabajo visual/carátula/paleta para que cambiar pista tarde <1ms
+        if getattr(self, '_ui_suspended', False):
+            self._deferred_metadata = dict(metadata)
+            self._deferred_art_refresh = True
+            self.current_art_url = art_url
+            self._pending_art_url = art_url
+            self._art_modes_dirty = {"normal", "compact", "expanded"}
+            self._track_art_timer.stop()
+            return
+
         self.title_label.setText(title)
         self.artist_label.setText(artist)
         self.compact_title.setText(title)
         self.compact_artist.setText(artist)
 
-        if title and title != "Sin reproducción":
-            self._pending_recent_meta = metadata
-            self._recent_save_timer.start()
-
+        curr_idx = getattr(self.mpris, 'current_index', 0)
         if hasattr(self, 'expanded_page') and self.expanded_page:
-            try:
-                self.expanded_page.update_metadata(metadata, getattr(self.mpris, 'current_index', 0))
-            except Exception as e:
-                print(f"[PlayerWidget] Error actualizando metadatos en expanded_page: {e}")
+            if getattr(self, 'view_mode', 'normal') == "expanded":
+                self._pending_expanded_meta = None
+                try:
+                    self.expanded_page.update_metadata(metadata, curr_idx)
+                except Exception as e:
+                    print(f"[PlayerWidget] Error actualizando metadatos en expanded_page: {e}")
+            else:
+                self._pending_expanded_meta = (dict(metadata), curr_idx)
 
         is_fav = self.config.is_favorite(title, artist)
+        self._current_is_fav = is_fav
         self._update_like_ui(is_fav)
 
         track_art_key = (
@@ -3142,6 +3407,9 @@ class FloatingMusicPlayer(QWidget):
             self.compact_ekg_bg.set_playing(is_playing)
         if hasattr(self, 'expanded_page') and self.expanded_page:
             self.expanded_page.set_playing_status(is_playing)
+
+        # Garantizar aislamiento de modo y suspensión si estamos minimizados o detrás de un juego
+        self._sync_ui_activity_state()
 
         play_icon = "pause" if is_playing else "play"
         norm_colors = self._get_button_gradient_colors("normal")
@@ -3181,37 +3449,51 @@ class FloatingMusicPlayer(QWidget):
         total_sec = length_sec if length_sec > 0 else self.duration_sec
         if total_sec > 0:
             self.duration_sec = total_sec
+
+        # Cero repaints de sliders/labels mientras la ventana está minimizada, oculta o detrás de un juego
+        if getattr(self, '_ui_suspended', False):
+            return
+
+        mode = getattr(self, 'view_mode', 'normal')
+        if mode == "expanded":
+            if hasattr(self, 'expanded_page') and self.expanded_page:
+                self.expanded_page.update_position(pos_sec, total_sec)
+            return
+
+        if total_sec > 0:
             val = int((pos_sec / total_sec) * 1000)
-            self.progress_bar.blockSignals(True)
-            self.progress_bar.setValue(val)
-            self.progress_bar.blockSignals(False)
             rem_sec = max(0, total_sec - pos_sec)
             force_h = (total_sec >= 3600)
+            left_txt = format_time_str(pos_sec, force_h)
+            right_txt = format_rem_time_str(rem_sec, force_h)
 
-            self.time_left_label.setText(format_time_str(pos_sec, force_h))
-            self.time_right_label.setText(format_rem_time_str(rem_sec, force_h))
-
-            if hasattr(self, 'compact_progress_bar') and self.compact_progress_bar:
-                self.compact_progress_bar.blockSignals(True)
-                self.compact_progress_bar.setValue(val)
-                self.compact_progress_bar.blockSignals(False)
-            if hasattr(self, 'compact_time_left') and self.compact_time_left:
-                self.compact_time_left.setText(format_time_str(pos_sec, force_h))
-            if hasattr(self, 'compact_time_right') and self.compact_time_right:
-                self.compact_time_right.setText(format_rem_time_str(rem_sec, force_h))
+            if mode == "normal":
+                self.progress_bar.blockSignals(True)
+                self.progress_bar.setValue(val)
+                self.progress_bar.blockSignals(False)
+                self.time_left_label.setText(left_txt)
+                self.time_right_label.setText(right_txt)
+            elif mode == "compact":
+                if hasattr(self, 'compact_progress_bar') and self.compact_progress_bar:
+                    self.compact_progress_bar.blockSignals(True)
+                    self.compact_progress_bar.setValue(val)
+                    self.compact_progress_bar.blockSignals(False)
+                if hasattr(self, 'compact_time_left') and self.compact_time_left:
+                    self.compact_time_left.setText(left_txt)
+                if hasattr(self, 'compact_time_right') and self.compact_time_right:
+                    self.compact_time_right.setText(right_txt)
         else:
-            self.progress_bar.setValue(0)
-            self.time_left_label.setText("0:00")
-            self.time_right_label.setText("-0:00")
-            if hasattr(self, 'compact_progress_bar') and self.compact_progress_bar:
-                self.compact_progress_bar.setValue(0)
-            if hasattr(self, 'compact_time_left') and self.compact_time_left:
-                self.compact_time_left.setText("0:00")
-            if hasattr(self, 'compact_time_right') and self.compact_time_right:
-                self.compact_time_right.setText("-0:00")
-
-        if hasattr(self, 'expanded_page') and self.expanded_page:
-            self.expanded_page.update_position(pos_sec, total_sec)
+            if mode == "normal":
+                self.progress_bar.setValue(0)
+                self.time_left_label.setText("0:00")
+                self.time_right_label.setText("-0:00")
+            elif mode == "compact":
+                if hasattr(self, 'compact_progress_bar') and self.compact_progress_bar:
+                    self.compact_progress_bar.setValue(0)
+                if hasattr(self, 'compact_time_left') and self.compact_time_left:
+                    self.compact_time_left.setText("0:00")
+                if hasattr(self, 'compact_time_right') and self.compact_time_right:
+                    self.compact_time_right.setText("-0:00")
 
     def _on_slider_pressed(self):
         self.is_user_seeking = True
@@ -3472,41 +3754,45 @@ class FloatingMusicPlayer(QWidget):
                 pix.fill(QColor(20, 20, 30))
             return pix
 
+        norm_w, norm_h = self._perf.normal_art_size
+        comp_w, comp_h = self._perf.compact_art_size
+        exp_w, exp_h = self._perf.expanded_art_max_size
+
         if current_mode == "normal":
             if hasattr(self, 'ekg_bg') and self.ekg_bg:
                 self.ekg_bg.set_art_mode(p_active.get("inner_art_mode", "auto"))
                 self.ekg_bg.set_cover_shape(p_active.get("cover_shape", "rounded"))
-                pix_norm = _load_pix(active_art, 250, 250)
+                pix_norm = _load_pix(active_art, norm_w, norm_h)
                 self.ekg_bg.set_album_art(pix_norm, art_path=active_art)
-            active_pix = get_cached_pixmap(active_art, 250, 250)
+            active_pix = get_cached_pixmap(active_art, norm_w, norm_h)
         elif current_mode == "compact":
             if hasattr(self, 'compact_art_widget') and self.compact_art_widget:
                 comp_art_mode = p_active.get("inner_art_mode", "auto")
                 self.compact_art_widget.always_play = (comp_art_mode == "custom_always")
                 self.compact_art_widget.set_cover_shape(p_active.get("cover_shape", "rounded"))
-                pix_comp = _load_pix(active_art, 220, 220)
+                pix_comp = _load_pix(active_art, comp_w, comp_h)
                 self.compact_art_widget.set_pixmap(pix_comp, art_path=active_art)
             if hasattr(self, 'compact_art') and self.compact_art:
                 pix_comp_raw = get_cached_pixmap(active_art, 100, 100)
                 self.compact_art.setPixmap(pix_comp_raw or QPixmap())
-            active_pix = get_cached_pixmap(active_art, 220, 220)
+            active_pix = get_cached_pixmap(active_art, comp_w, comp_h)
         else:
             if hasattr(self, 'expanded_page') and self.expanded_page and hasattr(self.expanded_page, 'artwork_ekg_widget') and self.expanded_page.artwork_ekg_widget:
                 exp_art_mode = p_active.get("inner_art_mode", "auto")
                 self.expanded_page.artwork_ekg_widget.always_play = (exp_art_mode == "custom_always")
-                pix_exp = _load_pix(active_art, 1200, 760)
+                pix_exp = _load_pix(active_art, exp_w, exp_h)
                 if hasattr(self.expanded_page, 'apply_album_art'):
                     self.expanded_page.apply_album_art(pix_exp, art_path=active_art)
                 else:
                     self.expanded_page.artwork_ekg_widget.set_album_art(pix_exp, art_path=active_art)
-            active_pix = get_cached_pixmap(active_art, 250, 250)
+            active_pix = get_cached_pixmap(active_art, norm_w, norm_h)
 
-        # Color del degradado automático derivado del arte del modo ACTIVO (sin escritura síncrona a disco por skip)
+        # Color del degradado automático derivado del arte del modo ACTIVO (sin escritura síncrona a disco ni QSS global)
         if (not active_pix or active_pix.isNull()) and is_video_file(active_art) and os.path.exists(active_art):
             from ui.image_cache import extract_video_thumbnail
             thumb = extract_video_thumbnail(active_art)
             if thumb and os.path.exists(thumb):
-                active_pix = get_cached_pixmap(thumb, 250, 250)
+                active_pix = get_cached_pixmap(thumb, norm_w, norm_h)
         if active_pix and not active_pix.isNull():
             self.current_pixmap = active_pix
             extracted_stops = extract_dominant_gradient_colors(active_pix, max_colors=4)
@@ -3515,7 +3801,7 @@ class FloatingMusicPlayer(QWidget):
                 p_active["auto_gradient_colors"] = extracted_stops
                 self.container.set_gradient_colors(extracted_stops, theme_mode="gradient_auto")
                 if getattr(self, 'button_color_source', 'gradient') == "gradient":
-                    self._apply_button_style()
+                    self._apply_active_mode_dynamic_style()
 
     def toggle_favorite(self):
         meta = self.mpris.current_metadata
@@ -3731,6 +4017,7 @@ class FloatingMusicPlayer(QWidget):
         self.config.set_personalization(self.view_mode, "stays_on_top", self.stays_on_top)
         self.set_window_flags()
         self.show()
+        self._sync_ui_activity_state()
 
     def _update_compact_play_style(self) -> None:
         if not hasattr(self, 'btn_compact_play') or not self.btn_compact_play:

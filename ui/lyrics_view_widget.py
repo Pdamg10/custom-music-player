@@ -8,6 +8,7 @@ from PyQt6.QtWidgets import (
 from PyQt6 import sip
 from lyrics_manager import LyricLine, LyricsFetcherThread, to_romaji
 from lyrics_translator import get_lyrics_translator, SUPPORTED_LANGUAGES
+from performance_profile import get_performance_profile
 
 
 class LyricLineWidget(QLabel):
@@ -41,25 +42,31 @@ class LyricLineWidget(QLabel):
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
         self.setCursor(Qt.CursorShape.PointingHandCursor if (is_synced and line.time_ms >= 0) else Qt.CursorShape.ArrowCursor)
 
-        self._shadow_effect = QGraphicsDropShadowEffect(self)
-        self._shadow_effect.setOffset(0, 1)
-        self._shadow_effect.setBlurRadius(5)
-        self._apply_shadow_color()
-        self.setGraphicsEffect(self._shadow_effect)
-
+        self._shadow_effect: Optional[QGraphicsDropShadowEffect] = None
         self._update_style()
 
-    def _apply_shadow_color(self) -> None:
-        if not hasattr(self, '_shadow_effect') or not self._shadow_effect:
-            return
-        col = self.theme_palette.get("shadow_color", QColor(0, 0, 0, 220))
-        if isinstance(col, str):
-            col = QColor(col)
-        self._shadow_effect.setColor(col)
+    def _sync_shadow_effect(self) -> None:
+        """Aplica QGraphicsDropShadowEffect únicamente a la línea activa (y nunca en equipos low-resource)."""
+        want_shadow = bool(self.is_active and get_performance_profile().enable_lyrics_active_shadow)
+        if want_shadow:
+            if self._shadow_effect is None:
+                eff = QGraphicsDropShadowEffect(self)
+                eff.setOffset(0, 1)
+                eff.setBlurRadius(7)
+                self._shadow_effect = eff
+                self.setGraphicsEffect(eff)
+            col = self.theme_palette.get("shadow_color", QColor(0, 0, 0, 220))
+            if isinstance(col, str):
+                col = QColor(col)
+            self._shadow_effect.setColor(col)
+        else:
+            if self._shadow_effect is not None:
+                self.setGraphicsEffect(None)
+                self._shadow_effect = None
 
     def set_theme_palette(self, palette: Dict[str, Any]) -> None:
         self.theme_palette = dict(palette or {})
-        self._apply_shadow_color()
+        self._sync_shadow_effect()
         self._update_style()
 
     def set_active(self, active: bool, accent_color: str = "") -> None:
@@ -112,8 +119,7 @@ class LyricLineWidget(QLabel):
                 rows.append(f"<span style='{trans_style}'>{trans_text}</span>")
             return "<br>".join(rows)
 
-        if hasattr(self, '_shadow_effect') and self._shadow_effect:
-            self._shadow_effect.setBlurRadius(8 if self.is_active else 5)
+        self._sync_shadow_effect()
 
         if not self.is_synced:
             # Letra plana (sin timestamps sincronizados)
@@ -297,6 +303,8 @@ class LyricsDisplayWidget(QWidget):
         self.translation_mode: str = "auto"
         self.font_family: str = "Sans Serif"
         self.cover_palette: Dict[str, Any] = {}
+        self._pending_cover_palette: Optional[Dict[str, Any]] = None
+        self._last_known_pos_ms: int = 0
         self.download_progress_dialog: Optional[QProgressDialog] = None
 
         # Temporizador para reanudar el auto-desplazamiento si el usuario hace scroll manual
@@ -507,8 +515,13 @@ class LyricsDisplayWidget(QWidget):
             self.lbl_status = None
 
     def set_cover_palette(self, palette: Dict[str, Any]) -> None:
-        """Aplica la paleta adaptativa de la carátula al contenedor de letras y a todas las líneas activas/inactivas."""
-        self.cover_palette = dict(palette or {})
+        """Aplica la paleta adaptativa de la carátula al contenedor de letras y a las líneas (diferida si está oculto)."""
+        new_pal = dict(palette or {})
+        self.cover_palette = new_pal
+        if not self.isVisible():
+            self._pending_cover_palette = new_pal
+            return
+        self._pending_cover_palette = None
         c_bg = self.cover_palette.get("container_bg", "rgba(10, 14, 26, 0.58)")
         c_border = self.cover_palette.get("container_border", "rgba(255, 255, 255, 0.12)")
         is_light = self.cover_palette.get("is_light_bg", False)
@@ -698,11 +711,12 @@ class LyricsDisplayWidget(QWidget):
         status_col = pal.get("status_color", "rgba(255, 255, 255, 0.40)")
         lbl.setStyleSheet(f"color: {status_col}; background: transparent; border: none;")
         lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        eff = QGraphicsDropShadowEffect(lbl)
-        eff.setBlurRadius(6)
-        eff.setOffset(0, 1)
-        eff.setColor(pal.get("shadow_color", QColor(0, 0, 0, 200)))
-        lbl.setGraphicsEffect(eff)
+        if get_performance_profile().enable_lyrics_active_shadow:
+            eff = QGraphicsDropShadowEffect(lbl)
+            eff.setBlurRadius(6)
+            eff.setOffset(0, 1)
+            eff.setColor(pal.get("shadow_color", QColor(0, 0, 0, 200)))
+            lbl.setGraphicsEffect(eff)
         self.lines_layout.addWidget(lbl)
 
     def _populate_lyrics_ui(self) -> None:
@@ -761,6 +775,8 @@ class LyricsDisplayWidget(QWidget):
     def update_position(self, pos_ms: int) -> None:
         """Actualiza la línea activa y centra la vista en función del tiempo actual de reproducción."""
         self._last_known_pos_ms = max(0, int(pos_ms))
+        if not self.isVisible():
+            return
         base_lines = self.original_lyrics_lines if self.original_lyrics_lines else self.lyrics_lines
         if not base_lines or not self.line_widgets:
             return
@@ -1181,6 +1197,15 @@ class LyricsDisplayWidget(QWidget):
             self.fetcher_thread = None
 
         self._cleanup_translation_worker()
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        pending = getattr(self, "_pending_cover_palette", None)
+        if pending is not None:
+            self._pending_cover_palette = None
+            self.set_cover_palette(pending)
+        if getattr(self, "_last_known_pos_ms", 0) > 0 and self.line_widgets:
+            self.update_position(self._last_known_pos_ms)
 
     def closeEvent(self, event) -> None:
         self.cleanup()

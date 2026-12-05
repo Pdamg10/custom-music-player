@@ -27,6 +27,7 @@ Retrofit baseline for `custom-music-player` (AIEF Level `L3`). Edit freely as th
 - `main.py` — Application entry point (Qt app, system tray, MPRIS2/SMTC initialization)
 - `mpris_server.py` — Linux D-Bus MPRIS2 media controller
 - `online_stream_manager.py` — YouTube & Spotify stream resolution and MP3 download (`yt-dlp` + `ffmpeg`)
+- `performance_profile.py` — Automatic cross-platform hardware detection (`low` / `balanced` / `high` tiers) scaling FPS, cache limits, media resolution, and effects
 - `remote_server.py` — Spotify-Connect LAN server (`aiohttp` REST/WS + HTTP Range streaming + mDNS/UDP discovery + QR/PIN pairing + sync)
 - `README.md` — Project documentation
 - `requirements.txt` — Python dependencies

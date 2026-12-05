@@ -43,6 +43,7 @@ from ui.icon_manager import (
     set_button_icon,
     get_volume_icon_name,
 )
+from performance_profile import get_performance_profile
 from ui.floating_nav import FloatingListNavWidget
 
 
@@ -197,8 +198,12 @@ class ExpandedArtworkDisplayWidget(QWidget):
         self._arm_angle: float = -26.0  # -26° = reposo/pausado, 0° = sobre el vinilo
         self._target_arm_angle: float = -26.0
 
+        self._perf = get_performance_profile()
+        self._suspended: bool = False
+        self._throttled: bool = False
+
         # Estados de animación Radial / Espectral
-        self.radial_bar_count: int = 72
+        self.radial_bar_count: int = self._perf.radial_bar_count
         self.radial_heights: List[float] = [0.08] * self.radial_bar_count
         self.target_radial_heights: List[float] = [0.08] * self.radial_bar_count
         self._radial_phase: float = 0.0
@@ -211,10 +216,79 @@ class ExpandedArtworkDisplayWidget(QWidget):
         self.h_bar_heights: List[float] = [0.06] * self.h_bar_count
 
         self.anim_timer = QTimer(self)
-        self.anim_timer.setInterval(30)
+        self.anim_timer.setInterval(self._perf.expanded_anim_interval_ms)
         self.anim_timer.timeout.connect(self._update_animation)
         self._gif_movie: Optional[QMovie] = None
         self._current_art_path: str = ""
+
+    def _needs_continuous_animation(self) -> bool:
+        fit_mode = getattr(self, 'cover_fit', 'full_bleed')
+        if fit_mode == "fit_glow":
+            return False
+        if fit_mode == "full_bleed":
+            return bool(self.is_playing and self._perf.enable_full_bleed_pulse)
+        return True
+
+    def _sync_media_and_timer(self) -> None:
+        can_run = (not self._suspended) and self.isVisible()
+        always_play = getattr(self, 'always_play', False)
+        want_media = can_run and (self.is_playing or always_play)
+
+        if self._gif_movie:
+            if want_media:
+                self._gif_movie.setPaused(False)
+                if self._gif_movie.state() != QMovie.MovieState.Running:
+                    self._gif_movie.start()
+            else:
+                self._gif_movie.setPaused(True)
+
+        if hasattr(self, '_video_player') and self._video_player:
+            if want_media:
+                if self._video_player.playbackState() != QMediaPlayer.PlaybackState.PlayingState:
+                    self._video_player.play()
+            else:
+                if self._video_player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
+                    self._video_player.pause()
+
+        if can_run and self._needs_continuous_animation() and (self.is_playing or self._bass_pulse > 0.01 or self._shockwaves or abs(self._target_arm_angle - self._arm_angle) > 0.4):
+            target_iv = self._perf.expanded_anim_bg_interval_ms if self._throttled else self._perf.expanded_anim_interval_ms
+            if self.anim_timer.interval() != target_iv:
+                self.anim_timer.setInterval(target_iv)
+            if not self.anim_timer.isActive():
+                self.anim_timer.start()
+        else:
+            if self.anim_timer.isActive():
+                self.anim_timer.stop()
+
+    def set_suspended(self, suspended: bool) -> None:
+        suspended = bool(suspended)
+        if self._suspended == suspended:
+            return
+        self._suspended = suspended
+        self._sync_media_and_timer()
+
+    def set_throttled(self, throttled: bool) -> None:
+        throttled = bool(throttled)
+        if self._throttled == throttled:
+            return
+        self._throttled = throttled
+        target_iv = self._perf.expanded_anim_bg_interval_ms if self._throttled else self._perf.expanded_anim_interval_ms
+        if self.anim_timer.interval() != target_iv:
+            self.anim_timer.setInterval(target_iv)
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        self._sync_media_and_timer()
+
+    def hideEvent(self, event) -> None:
+        super().hideEvent(event)
+        if self.anim_timer.isActive():
+            self.anim_timer.stop()
+        if self._gif_movie:
+            self._gif_movie.setPaused(True)
+        if hasattr(self, '_video_player') and self._video_player:
+            if self._video_player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
+                self._video_player.pause()
 
     def sizeHint(self) -> QSize:
         return QSize(360, 360)
@@ -222,11 +296,13 @@ class ExpandedArtworkDisplayWidget(QWidget):
     def set_visualizer_style(self, style: str) -> None:
         valid_styles = ("radial_waves", "vinyl", "card_glow")
         self.visualizer_style = style if style in valid_styles else "radial_waves"
+        self._sync_media_and_timer()
         self.update()
 
     def set_cover_fit(self, fit: str) -> None:
         valid_fits = ("full_bleed", "fit_glow", "radial_waves", "vinyl", "card_glow")
         self.cover_fit = fit if fit in valid_fits else "full_bleed"
+        self._sync_media_and_timer()
         self.update()
 
     def set_scrim_opacity(self, opacity: float) -> None:
@@ -261,20 +337,10 @@ class ExpandedArtworkDisplayWidget(QWidget):
     def set_playing(self, is_playing: bool) -> None:
         self.is_playing = bool(is_playing)
         self._target_arm_angle = 0.0 if self.is_playing else -26.0
-        always_play = getattr(self, 'always_play', False)
-        if self._gif_movie:
-            if self.is_playing or always_play:
-                self._gif_movie.start()
-            else:
-                self._gif_movie.setPaused(True)
-        if hasattr(self, '_video_player') and self._video_player:
-            if self.is_playing or always_play:
-                if self._video_player.playbackState() != QMediaPlayer.PlaybackState.PlayingState:
-                    self._video_player.play()
-            else:
-                self._video_player.pause()
-        if not self.anim_timer.isActive():
-            self.anim_timer.start()
+        self._sync_media_and_timer()
+        if not self.is_playing and not self._suspended and self.isVisible() and self._needs_continuous_animation():
+            if not self.anim_timer.isActive():
+                self.anim_timer.start()
 
     def start(self) -> None:
         self.set_playing(True)
@@ -367,17 +433,21 @@ class ExpandedArtworkDisplayWidget(QWidget):
             except Exception as e:
                 print(f"[ExpandedArtworkDisplayWidget] Error cargando video: {e}")
         elif art_path and os.path.exists(art_path) and not is_gif_file(art_path) and not is_video_file(art_path):
-            pm = QPixmap(art_path)
-            if not pm.isNull():
-                self.album_art = pm
+            if pixmap and not pixmap.isNull():
+                self.album_art = pixmap
             else:
-                self.album_art = pixmap if (pixmap and not pixmap.isNull()) else None
+                max_w, max_h = self._perf.expanded_art_max_size
+                pm = get_cached_pixmap(art_path, max_w, max_h)
+                self.album_art = pm if (pm and not pm.isNull()) else None
         else:
             self.album_art = pixmap if (pixmap and not pixmap.isNull()) else None
 
+        self._sync_media_and_timer()
         self.update()
 
     def _on_gif_frame_changed(self, frame_number: int) -> None:
+        if self._suspended or not self.isVisible():
+            return
         if self._gif_movie:
             pm = self._gif_movie.currentPixmap()
             if pm and not pm.isNull():
@@ -385,7 +455,7 @@ class ExpandedArtworkDisplayWidget(QWidget):
                 self.update()
 
     def _on_video_frame_changed(self, frame: Any) -> None:
-        if not self.isVisible():
+        if self._suspended or not self.isVisible():
             return
         if not hasattr(self, '_video_player') or self._video_player is None:
             return
@@ -393,7 +463,7 @@ class ExpandedArtworkDisplayWidget(QWidget):
             return
         import time
         now = time.time()
-        min_interval = 0.040  # 25 FPS para fluidez cinematográfica con 0% sobrecarga en CPU
+        min_interval = self._perf.video_frame_bg_min_interval if self._throttled else self._perf.video_frame_min_interval
         if now - getattr(self, '_last_video_frame_time', 0.0) < min_interval:
             return
         if getattr(self, '_processing_video_frame', False):
@@ -403,7 +473,7 @@ class ExpandedArtworkDisplayWidget(QWidget):
         try:
             img = frame.toImage()
             if img is not None and not img.isNull():
-                target_max = 960
+                target_max = self._perf.video_max_dim
                 if img.width() > target_max or img.height() > target_max:
                     img = img.scaled(target_max, target_max, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.FastTransformation)
                 self.album_art = QPixmap.fromImage(img)
@@ -425,85 +495,124 @@ class ExpandedArtworkDisplayWidget(QWidget):
         self.update()
 
     def _update_animation(self) -> None:
-        if not self.isVisible():
+        if self._suspended or not self.isVisible():
+            if self.anim_timer.isActive():
+                self.anim_timer.stop()
             return
 
         import math, random
 
-        # 1. Animación del brazo de vinilo
-        arm_diff = self._target_arm_angle - self._arm_angle
-        if abs(arm_diff) > 0.4:
-            self._arm_angle += arm_diff * 0.16
-        else:
-            self._arm_angle = self._target_arm_angle
+        fit_mode = getattr(self, 'cover_fit', 'full_bleed')
+        active_vis = fit_mode if fit_mode in ("radial_waves", "vinyl", "card_glow") else (
+            self.visualizer_style if fit_mode == "visualizer" else fit_mode
+        )
 
-        # 2. Rotación continua
-        if self.is_playing:
-            rot_speed = 0.6 if self.visualizer_style == "vinyl" else 0.35
-            self._rotation_angle = (self._rotation_angle + rot_speed) % 360.0
+        # fit_glow es estático: cero ticks de animación
+        if active_vis == "fit_glow":
+            self._bass_pulse = 0.0
+            if self.anim_timer.isActive():
+                self.anim_timer.stop()
+            return
 
-        # 3. Simulación Acústica Espectral (Radial Waves y Card Glow)
-        if self.is_playing:
-            self._radial_phase += 0.22
-            bass_val = 0.0
-            for i in range(self.radial_bar_count):
-                norm_a = i / float(self.radial_bar_count)
-                sym_x = abs(math.sin(norm_a * math.pi))
-                w1 = math.sin(self._radial_phase * 1.8 + norm_a * 12.0) * 0.42 + 0.50
-                w2 = math.cos(self._radial_phase * 2.8 - norm_a * 18.0) * 0.28 + 0.35
-                noise = random.uniform(-0.10, 0.25)
-                target = max(0.08, min(0.98, (w1 * 0.55 + w2 * 0.45 + noise) * (0.55 + 0.45 * sym_x)))
-                factor = 0.40 if target > self.radial_heights[i] else 0.20
-                self.radial_heights[i] += (target - self.radial_heights[i]) * factor
-                if i in (0, 1, 2, 35, 36, 70, 71):
-                    bass_val = max(bass_val, target)
-
-            # Pulso rítmico central
-            self._bass_pulse = max(self._bass_pulse * 0.88, bass_val * 0.30)
-
-            # Ondas de choque expansivas (Shockwaves)
-            self._shockwave_cooldown -= 1
-            if self._bass_pulse > 0.18 and self._shockwave_cooldown <= 0:
-                self._shockwaves.append({"radius_factor": 1.0, "opacity": 0.80})
-                self._shockwave_cooldown = 14
-
-            # Simulación para barras horizontales (Card Glow)
-            for j in range(self.h_bar_count):
-                norm_j = j / max(1, self.h_bar_count - 1)
-                hw1 = math.sin(self._radial_phase * 1.6 + norm_j * 5.2) * 0.40 + 0.50
-                hw2 = math.cos(self._radial_phase * 2.9 - norm_j * 8.5) * 0.28 + 0.35
-                htarget = max(0.08, min(0.98, (hw1 * 0.55 + hw2 * 0.45 + random.uniform(-0.10, 0.22)) * (math.sin(norm_j * math.pi) * 0.45 + 0.55)))
-                hfactor = 0.35 if htarget > self.h_bar_heights[j] else 0.18
-                self.h_bar_heights[j] += (htarget - self.h_bar_heights[j]) * hfactor
-
-        else:
-            # Decaimiento suave a línea base en pausa
-            all_rest = True
-            for i in range(self.radial_bar_count):
-                self.radial_heights[i] += (0.05 - self.radial_heights[i]) * 0.14
-                if self.radial_heights[i] > 0.06:
-                    all_rest = False
-            for j in range(self.h_bar_count):
-                self.h_bar_heights[j] += (0.05 - self.h_bar_heights[j]) * 0.14
-                if self.h_bar_heights[j] > 0.06:
-                    all_rest = False
-            self._bass_pulse *= 0.80
-            if all_rest and abs(arm_diff) <= 0.4 and not self._shockwaves:
+        # full_bleed: solo pulso rítmico O(1) (desactivado en low-resource), sin calcular 108 barras
+        if active_vis == "full_bleed":
+            if not self._perf.enable_full_bleed_pulse or not self.is_playing:
+                self._bass_pulse = 0.0
                 if self.anim_timer.isActive():
                     self.anim_timer.stop()
+                self.update()
+                return
+            self._radial_phase += 0.18
+            self._bass_pulse = 0.10 + 0.14 * abs(math.sin(self._radial_phase))
+            is_video_running = bool(
+                hasattr(self, '_video_player') and
+                self._video_player and
+                self._video_player.playbackState() == QMediaPlayer.PlaybackState.PlayingState
+            )
+            if not is_video_running:
+                self.update()
+            return
 
-        # Actualizar ondas de choque
-        new_shockwaves = []
-        for sw in self._shockwaves:
-            sw["radius_factor"] += 0.032
-            sw["opacity"] -= 0.040
-            if sw["opacity"] > 0.02 and sw["radius_factor"] < 1.70:
-                new_shockwaves.append(sw)
-        self._shockwaves = new_shockwaves
+        # 1. Animación del brazo de vinilo y rotación (solo modos vinyl / radial_waves)
+        arm_diff = 0.0
+        if active_vis == "vinyl":
+            arm_diff = self._target_arm_angle - self._arm_angle
+            if abs(arm_diff) > 0.4:
+                self._arm_angle += arm_diff * 0.16
+            else:
+                self._arm_angle = self._target_arm_angle
+            if self.is_playing:
+                self._rotation_angle = (self._rotation_angle + 0.6) % 360.0
+            elif abs(arm_diff) <= 0.4:
+                if self.anim_timer.isActive():
+                    self.anim_timer.stop()
+                return
+        elif active_vis == "radial_waves":
+            if self.is_playing:
+                self._rotation_angle = (self._rotation_angle + 0.35) % 360.0
+                self._radial_phase += 0.22
+                bass_val = 0.0
+                n_bars = self.radial_bar_count
+                bass_indices = (0, 1, 2, n_bars // 2 - 1, n_bars // 2, n_bars - 2, n_bars - 1)
+                for i in range(n_bars):
+                    norm_a = i / float(n_bars)
+                    sym_x = abs(math.sin(norm_a * math.pi))
+                    w1 = math.sin(self._radial_phase * 1.8 + norm_a * 12.0) * 0.42 + 0.50
+                    w2 = math.cos(self._radial_phase * 2.8 - norm_a * 18.0) * 0.28 + 0.35
+                    noise = random.uniform(-0.10, 0.25)
+                    target = max(0.08, min(0.98, (w1 * 0.55 + w2 * 0.45 + noise) * (0.55 + 0.45 * sym_x)))
+                    factor = 0.40 if target > self.radial_heights[i] else 0.20
+                    self.radial_heights[i] += (target - self.radial_heights[i]) * factor
+                    if i in bass_indices:
+                        bass_val = max(bass_val, target)
 
-        # Si el video está en reproducción activa, los fotogramas del video
-        # ya invocan update() a 25 FPS. Evitamos duplicar llamadas a update() aquí
-        # para no saturar el renderizador de la ventana a 60 FPS innecesariamente.
+                self._bass_pulse = max(self._bass_pulse * 0.88, bass_val * 0.30)
+
+                if self._perf.enable_shockwaves:
+                    self._shockwave_cooldown -= 1
+                    if self._bass_pulse > 0.18 and self._shockwave_cooldown <= 0:
+                        self._shockwaves.append({"radius_factor": 1.0, "opacity": 0.80})
+                        self._shockwave_cooldown = 14
+            else:
+                all_rest = True
+                for i in range(self.radial_bar_count):
+                    self.radial_heights[i] += (0.05 - self.radial_heights[i]) * 0.14
+                    if self.radial_heights[i] > 0.06:
+                        all_rest = False
+                self._bass_pulse *= 0.80
+                if all_rest and not self._shockwaves:
+                    if self.anim_timer.isActive():
+                        self.anim_timer.stop()
+        elif active_vis == "card_glow":
+            if self.is_playing:
+                self._radial_phase += 0.22
+                for j in range(self.h_bar_count):
+                    norm_j = j / max(1, self.h_bar_count - 1)
+                    hw1 = math.sin(self._radial_phase * 1.6 + norm_j * 5.2) * 0.40 + 0.50
+                    hw2 = math.cos(self._radial_phase * 2.9 - norm_j * 8.5) * 0.28 + 0.35
+                    htarget = max(0.08, min(0.98, (hw1 * 0.55 + hw2 * 0.45 + random.uniform(-0.10, 0.22)) * (math.sin(norm_j * math.pi) * 0.45 + 0.55)))
+                    hfactor = 0.35 if htarget > self.h_bar_heights[j] else 0.18
+                    self.h_bar_heights[j] += (htarget - self.h_bar_heights[j]) * hfactor
+            else:
+                all_rest = True
+                for j in range(self.h_bar_count):
+                    self.h_bar_heights[j] += (0.05 - self.h_bar_heights[j]) * 0.14
+                    if self.h_bar_heights[j] > 0.06:
+                        all_rest = False
+                if all_rest:
+                    if self.anim_timer.isActive():
+                        self.anim_timer.stop()
+
+        # Actualizar ondas de choque solo si hay activas
+        if self._shockwaves:
+            new_shockwaves = []
+            for sw in self._shockwaves:
+                sw["radius_factor"] += 0.032
+                sw["opacity"] -= 0.040
+                if sw["opacity"] > 0.02 and sw["radius_factor"] < 1.70:
+                    new_shockwaves.append(sw)
+            self._shockwaves = new_shockwaves
+
         is_video_running = bool(
             hasattr(self, '_video_player') and
             self._video_player and
@@ -3916,7 +4025,8 @@ class ExpandedPageView(QWidget):
                 self.custom_inner_image,
                 self.inner_art_mode
             )
-            pix = get_cached_pixmap(effective_art, 1200, 760) if effective_art else None
+            max_w, max_h = get_performance_profile().expanded_art_max_size
+            pix = get_cached_pixmap(effective_art, max_w, max_h) if effective_art else None
             self.artwork_ekg_widget.set_album_art(pix, art_path=effective_art)
 
     def _flush_pending_lyrics(self) -> None:
@@ -4068,6 +4178,23 @@ class ExpandedPageView(QWidget):
             if hasattr(self, 'np_btn_mute') and self.np_btn_mute:
                 set_button_icon(self.np_btn_mute, icon_name, "#ffffff", 18)
 
+    def set_suspended(self, suspended: bool) -> None:
+        """Suspende o reanuda animaciones, video, GIFs y marquesinas de la vista expandida."""
+        if hasattr(self, 'artwork_ekg_widget') and self.artwork_ekg_widget:
+            self.artwork_ekg_widget.set_suspended(suspended)
+        for lbl_name in ('np_song_title', 'np_song_artist'):
+            lbl = getattr(self, lbl_name, None)
+            if lbl and hasattr(lbl, 'set_suspended'):
+                lbl.set_suspended(suspended)
+
+    def set_throttled(self, throttled: bool) -> None:
+        if hasattr(self, 'artwork_ekg_widget') and self.artwork_ekg_widget:
+            self.artwork_ekg_widget.set_throttled(throttled)
+        for lbl_name in ('np_song_title', 'np_song_artist'):
+            lbl = getattr(self, lbl_name, None)
+            if lbl and hasattr(lbl, 'set_throttled'):
+                lbl.set_throttled(throttled)
+
     def update_position(self, pos_sec: int, length_sec: int) -> None:
         if getattr(self, 'is_user_seeking', False):
             return
@@ -4075,6 +4202,8 @@ class ExpandedPageView(QWidget):
             return
         total_sec = length_sec if length_sec > 0 else getattr(self, 'duration_sec', 0)
         self.duration_sec = total_sec
+        if not self.isVisible():
+            return
         if total_sec > 0:
             val = int((pos_sec / total_sec) * 1000)
             self.np_progress_bar.blockSignals(True)
@@ -4090,15 +4219,20 @@ class ExpandedPageView(QWidget):
             self.np_time_left.setText("0:00")
             self.np_time_right.setText("-0:00")
 
-        if hasattr(self, 'lyrics_display_widget') and self.lyrics_display_widget:
+        if hasattr(self, 'lyrics_display_widget') and self.lyrics_display_widget and self.expanded_show_lyrics:
             if time.time() - getattr(self, '_last_ms_pos_update', 0) > 1.2:
                 self.lyrics_display_widget.update_position(int(pos_sec * 1000))
 
     def update_position_ms(self, pos_ms: int) -> None:
-        """Actualiza la visualización de letras en tiempo real a nivel de milisegundos."""
+        """Actualiza la visualización de letras en tiempo real a nivel de milisegundos (solo si están visibles)."""
         self._last_ms_pos_update = time.time()
-        if hasattr(self, 'lyrics_display_widget') and self.lyrics_display_widget:
-            self.lyrics_display_widget.update_position(pos_ms)
+        lyrics_w = getattr(self, 'lyrics_display_widget', None)
+        if not lyrics_w:
+            return
+        if not self.isVisible() or not getattr(self, 'expanded_show_lyrics', True) or not lyrics_w.isVisible():
+            lyrics_w._last_known_pos_ms = max(0, int(pos_ms))
+            return
+        lyrics_w.update_position(pos_ms)
 
     def update_volume(self, volume: float) -> None:
         val = int(max(0.0, min(1.0, volume)) * 100)

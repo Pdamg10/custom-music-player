@@ -1,24 +1,62 @@
 from PyQt6.QtCore import QTimer
 from PyQt6.QtGui import QColor, QFont, QFontMetrics, QPainter
 from PyQt6.QtWidgets import QWidget
+from performance_profile import get_performance_profile
 
 
 class MarqueeLabel(QWidget):
     def __init__(self, text="", font=None, color_str="#ffffff", parent=None):
         super().__init__(parent)
+        prof = get_performance_profile()
         self._text = text
         self._color_str = color_str
         self._offset = 0
-        self._scroll_speed = 1  # píxeles por tick
+        self._scroll_speed = prof.marquee_step_px
+        self._base_interval_ms = prof.marquee_interval_ms
+        self._suspended = False
+        self._throttled = False
         self._text_width = 0
         self._timer = QTimer(self)
         self._timer.timeout.connect(self._on_tick)
-        self._timer.setInterval(40)  # 25 fps para scroll suave
+        self._timer.setInterval(self._base_interval_ms)
 
         if font:
             self.setFont(font)
 
         self.setText(text)
+
+    def set_suspended(self, suspended: bool) -> None:
+        self._suspended = bool(suspended)
+        self._sync_timer_state()
+
+    def set_throttled(self, throttled: bool) -> None:
+        self._throttled = bool(throttled)
+        target_interval = max(self._base_interval_ms * 2, 100) if self._throttled else self._base_interval_ms
+        if self._timer.interval() != target_interval:
+            self._timer.setInterval(target_interval)
+
+    def _sync_timer_state(self) -> None:
+        should_run = (
+            not self._suspended
+            and self.isVisible()
+            and self._text_width > self.width()
+            and self.width() > 0
+        )
+        if should_run:
+            if not self._timer.isActive():
+                self._timer.start()
+        else:
+            if self._timer.isActive():
+                self._timer.stop()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._sync_timer_state()
+
+    def hideEvent(self, event):
+        super().hideEvent(event)
+        if self._timer.isActive():
+            self._timer.stop()
 
     def setFont(self, font: QFont):
         super().setFont(font)
@@ -54,19 +92,18 @@ class MarqueeLabel(QWidget):
     def _update_text_width(self):
         metrics = QFontMetrics(self.font())
         self._text_width = metrics.horizontalAdvance(self._text)
-        if self._text_width > self.width() and self.width() > 0:
-            if not self._timer.isActive():
-                self._timer.start()
-        else:
-            if self._timer.isActive():
-                self._timer.stop()
+        if self._text_width <= self.width() or self.width() <= 0:
             self._offset = 0
+        self._sync_timer_state()
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
         self._update_text_width()
 
     def _on_tick(self):
+        if self._suspended or not self.isVisible():
+            self._timer.stop()
+            return
         if self._text_width <= self.width():
             self._offset = 0
             self._timer.stop()

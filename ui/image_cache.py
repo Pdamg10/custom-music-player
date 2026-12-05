@@ -3,6 +3,7 @@
 import hashlib
 import os
 import subprocess
+import sys
 import threading
 import urllib.parse
 import uuid
@@ -20,6 +21,7 @@ from PyQt6.QtGui import (
     QPixmap,
 )
 from library_manager import VIDEO_EXTENSIONS
+from performance_profile import get_performance_profile
 
 GIF_EXTENSIONS = {".gif"}
 
@@ -28,12 +30,45 @@ _ROUNDED_PIXMAP_CACHE: Dict[tuple, QPixmap] = {}
 _PLACEHOLDER_CACHE: Dict[tuple, QPixmap] = {}
 _PROXY_LOCK = threading.Lock()
 _ACTIVE_PROXIES: set = set()
+_THUMB_LOCK = threading.Lock()
+_ACTIVE_THUMBS: set = set()
 
 
-def _trim_cache_if_needed(cache: dict, max_size: int = 250, prune_count: int = 50) -> None:
+def _low_priority_subprocess_kwargs() -> Dict[str, Any]:
+    """Devuelve kwargs de subprocess para ejecutar ffmpeg/ffprobe en baja prioridad sin competir con juegos."""
+    kwargs: Dict[str, Any] = {}
+    if sys.platform == "win32":
+        below_normal = getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0x00004000)
+        no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        kwargs["creationflags"] = below_normal | no_window
+    else:
+        def _set_nice() -> None:
+            try:
+                os.nice(10)
+            except Exception:
+                pass
+        kwargs["preexec_fn"] = _set_nice
+    return kwargs
+
+
+def _trim_cache_if_needed(cache: dict, max_size: Optional[int] = None, prune_count: Optional[int] = None) -> None:
+    if max_size is None:
+        prof = get_performance_profile()
+        max_size = prof.rounded_cache_max if cache is _ROUNDED_PIXMAP_CACHE else prof.pixmap_cache_max
+    if prune_count is None:
+        prune_count = max(15, max_size // 5)
     if len(cache) > max_size:
         for k in list(cache.keys())[:prune_count]:
             cache.pop(k, None)
+
+
+def put_cached_pixmap(path_or_url: str, pixmap: Optional[QPixmap], width: int = 0, height: int = 0) -> None:
+    """Almacena un QPixmap ya decodificado en caché LRU para evitar recargas de red/disco."""
+    if not path_or_url or pixmap is None or pixmap.isNull():
+        return
+    clean_path = clean_art_path(path_or_url)
+    _trim_cache_if_needed(_PIXMAP_CACHE)
+    _PIXMAP_CACHE[(clean_path, width, height)] = pixmap
 
 
 def clean_art_path(path_or_url: Any) -> str:
@@ -82,8 +117,8 @@ def get_media_type(path_or_url: Any) -> str:
     return "none"
 
 
-def extract_video_thumbnail(video_path: str) -> str:
-    """Extrae de forma ultra-rápida un fotograma de un video y lo cachea en disco."""
+def extract_video_thumbnail(video_path: str, allow_blocking: Optional[bool] = None) -> str:
+    """Extrae un fotograma de un video y lo cachea en disco sin bloquear jamás el hilo principal de UI."""
     clean_p = clean_art_path(video_path)
     if not clean_p or not os.path.exists(clean_p) or not os.path.isfile(clean_p):
         return ""
@@ -98,33 +133,54 @@ def extract_video_thumbnail(video_path: str) -> str:
         if os.path.exists(thumb_path) and os.path.getsize(thumb_path) > 0:
             return thumb_path
 
-        import subprocess
-        # Intento 1: A los 0.5s para evitar fotogramas iniciales en negro
-        cmd = [
-            "ffmpeg", "-y",
-            "-ss", "00:00:00.500",
-            "-i", clean_p,
-            "-vframes", "1",
-            "-q:v", "2",
-            thumb_path
-        ]
-        subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=4)
-        if os.path.exists(thumb_path) and os.path.getsize(thumb_path) > 0:
-            return thumb_path
+        def _extract_sync() -> str:
+            sp_kwargs = _low_priority_subprocess_kwargs()
+            try:
+                cmd = [
+                    "ffmpeg", "-y",
+                    "-ss", "00:00:00.500",
+                    "-i", clean_p,
+                    "-vframes", "1",
+                    "-q:v", "3",
+                    thumb_path
+                ]
+                subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=4, **sp_kwargs)
+                if os.path.exists(thumb_path) and os.path.getsize(thumb_path) > 0:
+                    return thumb_path
 
-        # Intento 2 (Fallback): Al inicio exacto (00:00:00) para clips cortos o timestamps singulares
-        cmd_fallback = [
-            "ffmpeg", "-y",
-            "-i", clean_p,
-            "-vframes", "1",
-            "-q:v", "2",
-            thumb_path
-        ]
-        subprocess.run(cmd_fallback, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=4)
-        if os.path.exists(thumb_path) and os.path.getsize(thumb_path) > 0:
-            return thumb_path
+                cmd_fallback = [
+                    "ffmpeg", "-y",
+                    "-i", clean_p,
+                    "-vframes", "1",
+                    "-q:v", "3",
+                    thumb_path
+                ]
+                subprocess.run(cmd_fallback, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=4, **sp_kwargs)
+                if os.path.exists(thumb_path) and os.path.getsize(thumb_path) > 0:
+                    return thumb_path
+            except Exception as e:
+                print(f"[ImageCache] Error extrayendo fotograma de video {clean_p}: {e}")
+            finally:
+                with _THUMB_LOCK:
+                    _ACTIVE_THUMBS.discard(thumb_path)
+            return ""
+
+        should_block = (
+            bool(allow_blocking)
+            if allow_blocking is not None
+            else (threading.current_thread() is not threading.main_thread())
+        )
+        if should_block:
+            return _extract_sync()
+
+        # En el hilo GUI: lanzar en segundo plano en baja prioridad y retornar de inmediato (0 ms bloqueo)
+        with _THUMB_LOCK:
+            if thumb_path in _ACTIVE_THUMBS:
+                return ""
+            _ACTIVE_THUMBS.add(thumb_path)
+        threading.Thread(target=_extract_sync, daemon=True).start()
     except Exception as e:
-        print(f"[ImageCache] Error extrayendo fotograma de video {clean_p}: {e}")
+        print(f"[ImageCache] Error preparando fotograma de video {clean_p}: {e}")
 
     return ""
 
@@ -135,76 +191,36 @@ _VALID_MP4_CACHE: Dict[str, Tuple[float, bool]] = {}
 
 def get_video_playback_source(video_path: str, on_ready_callback: Optional[Callable[[str], None]] = None) -> str:
     """
-    Retorna la ruta optimizada para reproducir el video en tiempo real sin lag ni consumo excesivo de CPU.
-    Si el video original ya es ligero (<= 854px en su dimensión mayor y <= 30 FPS), se reproduce directamente.
-    Si es de alta resolución (720p, 1080p, 4K) o alta tasa de refresco (> 30 FPS como 50/60 FPS),
-    genera en segundo plano un proxy ultrarrápido a 30 FPS y max 854px en caché para garantizar 60 FPS fluidos
-    en la interfaz de usuario con 0% de sobrecarga en el bucle de eventos.
+    Retorna la ruta optimizada para reproducir el video en tiempo real sin bloquear el hilo de UI.
+    - Si el proxy ya existe en disco y tiene tamaño válido, se devuelve en <1 ms (sin ffprobe síncrono).
+    - Todo análisis con ffprobe y transcodificación con ffmpeg corre en un hilo daemon de baja prioridad
+      ajustado al perfil de hardware detectado (resolución, FPS y threads limitados).
     """
     clean_p = clean_art_path(video_path)
     if not clean_p or not os.path.exists(clean_p) or not os.path.isfile(clean_p):
         return video_path
+
+    prof = get_performance_profile()
+    max_dim = prof.video_proxy_max_dim
+    max_fps = prof.video_proxy_fps
+    ffmpeg_threads = str(max(1, prof.ffmpeg_proxy_threads))
 
     try:
         mtime = os.path.getmtime(clean_p)
         cached_probe = _VIDEO_PROBE_CACHE.get(clean_p)
         if cached_probe and cached_probe[0] == mtime:
             w_val, h_val, fps_val = cached_probe[1], cached_probe[2], cached_probe[3]
-        else:
-            cmd = [
-                "ffprobe", "-v", "error",
-                "-select_streams", "v:0",
-                "-show_entries", "stream=width,height,r_frame_rate",
-                "-of", "csv=s=x:p=0",
-                clean_p
-            ]
-            out = subprocess.check_output(cmd, stderr=subprocess.DEVNULL, timeout=1.5).decode().strip()
-            w_val, h_val, fps_val = 0, 0, 30.0
-            if "x" in out:
-                parts = out.split("x")
-                if len(parts) >= 2:
-                    w_val = int(parts[0])
-                    h_val = int(parts[1])
-                if len(parts) >= 3:
-                    fps_str = parts[2].strip()
-                    if "/" in fps_str:
-                        num, den = fps_str.split("/", 1)
-                        if float(den) > 0:
-                            fps_val = float(num) / float(den)
-                    elif fps_str:
-                        fps_val = float(fps_str)
-            _VIDEO_PROBE_CACHE[clean_p] = (mtime, w_val, h_val, fps_val)
+            if 0 < max(w_val, h_val) <= max_dim and fps_val <= (max_fps + 0.5):
+                return clean_p
 
-        # Si el video ya es ligero (<= 854px y <= 30.5 fps), reproducir directamente
-        if 0 < max(w_val, h_val) <= 854 and fps_val <= 30.5:
-            return clean_p
-    except Exception:
-        pass
-
-    try:
         from config_manager import get_platform_base_dir
         cache_dir = get_platform_base_dir("config", os.path.join("covers", "video_proxies"))
         os.makedirs(cache_dir, exist_ok=True)
-        v_hash = hashlib.md5(f"{clean_p}_{mtime}".encode("utf-8")).hexdigest()
-        proxy_path = os.path.join(cache_dir, f"{v_hash}_opt30.mp4")
+        v_hash = hashlib.md5(f"{clean_p}_{mtime}_{max_dim}_{max_fps}".encode("utf-8")).hexdigest()
+        proxy_path = os.path.join(cache_dir, f"{v_hash}_opt{max_fps}.mp4")
 
-        def _is_valid_mp4(p: str) -> bool:
-            if not os.path.exists(p) or os.path.getsize(p) < 10000:
-                return False
-            pmtime = os.path.getmtime(p)
-            cached_valid = _VALID_MP4_CACHE.get(p)
-            if cached_valid and cached_valid[0] == pmtime:
-                return cached_valid[1]
-            try:
-                check_cmd = ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", p]
-                dur_str = subprocess.check_output(check_cmd, stderr=subprocess.DEVNULL, timeout=1.5).decode().strip()
-                res = float(dur_str) > 0.1
-                _VALID_MP4_CACHE[p] = (pmtime, res)
-                return res
-            except Exception:
-                return False
-
-        if _is_valid_mp4(proxy_path):
+        # Vía instantánea (<0.1ms): si el proxy ya fue generado atómicamente con os.replace, está listo
+        if os.path.exists(proxy_path) and os.path.getsize(proxy_path) >= 10000:
             return proxy_path
 
         with _PROXY_LOCK:
@@ -212,26 +228,75 @@ def get_video_playback_source(video_path: str, on_ready_callback: Optional[Calla
                 return clean_p
             _ACTIVE_PROXIES.add(proxy_path)
 
-        def _generate():
+        def _probe_and_generate() -> None:
+            sp_kwargs = _low_priority_subprocess_kwargs()
             temp_proxy = f"{proxy_path}.tmp_{os.getpid()}_{uuid.uuid4().hex[:8]}.mp4"
             try:
-                # Transcodificación acelerada a 30 FPS y max 854px con ultrafast para reproducción instantánea y fluida
-                scale_filter = "scale=w='if(gt(iw,ih),min(854,iw),trunc(iw*854/ih/2)*2)':h='if(gt(iw,ih),trunc(ih*854/iw/2)*2,min(854,ih))',fps=30,format=yuv420p"
+                # 1. Sondeo ffprobe fuera del hilo GUI
+                w_val, h_val, fps_val = 0, 0, float(max_fps)
+                try:
+                    cmd = [
+                        "ffprobe", "-v", "error",
+                        "-select_streams", "v:0",
+                        "-show_entries", "stream=width,height,r_frame_rate",
+                        "-of", "csv=s=x:p=0",
+                        clean_p
+                    ]
+                    out = subprocess.check_output(cmd, stderr=subprocess.DEVNULL, timeout=2.0, **sp_kwargs).decode().strip()
+                    if "x" in out:
+                        parts = out.split("x")
+                        if len(parts) >= 2:
+                            w_val = int(parts[0])
+                            h_val = int(parts[1])
+                        if len(parts) >= 3:
+                            fps_str = parts[2].strip()
+                            if "/" in fps_str:
+                                num, den = fps_str.split("/", 1)
+                                if float(den) > 0:
+                                    fps_val = float(num) / float(den)
+                            elif fps_str:
+                                fps_val = float(fps_str)
+                    _VIDEO_PROBE_CACHE[clean_p] = (mtime, w_val, h_val, fps_val)
+                except Exception:
+                    pass
+
+                # Si ya es suficientemente ligero para el perfil actual, no transcodificar
+                if 0 < max(w_val, h_val) <= max_dim and fps_val <= (max_fps + 0.5):
+                    return
+
+                # 2. Transcodificación en baja prioridad (nunca roba CPU a juegos)
+                scale_filter = (
+                    f"scale=w='if(gt(iw,ih),min({max_dim},iw),trunc(iw*{max_dim}/ih/2)*2)':"
+                    f"h='if(gt(iw,ih),trunc(ih*{max_dim}/iw/2)*2,min({max_dim},ih))',"
+                    f"fps={max_fps},format=yuv420p"
+                )
                 cpu_cmd = [
                     "ffmpeg", "-y", "-i", clean_p,
                     "-vf", scale_filter,
-                    "-c:v", "libx264", "-preset", "ultrafast", "-crf", "24",
-                    "-threads", "4",
+                    "-c:v", "libx264", "-preset", "ultrafast", "-crf", "25",
+                    "-threads", ffmpeg_threads,
                     "-pix_fmt", "yuv420p",
                     "-movflags", "+faststart",
                     "-an", temp_proxy
                 ]
-                res = subprocess.run(cpu_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=90.0)
-                if _is_valid_mp4(temp_proxy):
-                    os.replace(temp_proxy, proxy_path)
-                    if on_ready_callback:
-                        on_ready_callback(proxy_path)
-                    return
+                subprocess.run(cpu_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=90.0, **sp_kwargs)
+
+                if os.path.exists(temp_proxy) and os.path.getsize(temp_proxy) >= 10000:
+                    try:
+                        check_cmd = [
+                            "ffprobe", "-v", "error",
+                            "-show_entries", "format=duration",
+                            "-of", "default=noprint_wrappers=1:nokey=1",
+                            temp_proxy
+                        ]
+                        dur_str = subprocess.check_output(check_cmd, stderr=subprocess.DEVNULL, timeout=2.0, **sp_kwargs).decode().strip()
+                        if float(dur_str) > 0.1:
+                            os.replace(temp_proxy, proxy_path)
+                            if on_ready_callback:
+                                on_ready_callback(proxy_path)
+                            return
+                    except Exception:
+                        pass
             except Exception:
                 pass
             finally:
@@ -243,7 +308,7 @@ def get_video_playback_source(video_path: str, on_ready_callback: Optional[Calla
                     except Exception:
                         pass
 
-        threading.Thread(target=_generate, daemon=True).start()
+        threading.Thread(target=_probe_and_generate, daemon=True).start()
         return clean_p
     except Exception:
         return clean_p

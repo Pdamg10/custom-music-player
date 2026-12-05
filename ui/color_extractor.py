@@ -1,12 +1,17 @@
 from typing import Optional, List, Dict, Tuple, Any
 from PyQt6.QtGui import QPixmap, QColor
+from performance_profile import get_performance_profile
 
 _GRADIENT_CACHE: Dict[Tuple[int, int], List[str]] = {}
 _ACCENT_CACHE: Dict[int, str] = {}
 _LYRICS_PALETTE_CACHE: Dict[Tuple[int, str], Dict[str, Any]] = {}
 
 
-def _prune_cache_if_needed(cache: dict, max_size: int = 150, prune_count: int = 30) -> None:
+def _prune_cache_if_needed(cache: dict, max_size: Optional[int] = None, prune_count: Optional[int] = None) -> None:
+    if max_size is None:
+        max_size = get_performance_profile().color_cache_max
+    if prune_count is None:
+        prune_count = max(15, max_size // 5)
     if len(cache) > max_size:
         for k in list(cache.keys())[:prune_count]:
             cache.pop(k, None)

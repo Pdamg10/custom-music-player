@@ -95,28 +95,38 @@ def build_mode_pill_style(
             f"QPushButton:pressed {{ background-color: rgba(255, 255, 255, 0.28); color: #ffffff; }}"
         )
 
+_LAST_KNOB_ACCENT_HEX: str = ""
+
+
 def get_main_style(accent_hex: str = "#ff1744", btn_gradient_effect: bool = False, gradient_colors: list = None, font_family: str = "Sans Serif") -> str:
+    global _LAST_KNOB_ACCENT_HEX
     clean_font = font_family or "Sans Serif"
+    clean_accent_hex = (accent_hex or "#ff1744").split(';')[0].strip() or "#ff1744"
     try:
         from PyQt6.QtWidgets import QApplication
-        if QApplication.instance() is not None:
+        needs_knobs = (
+            _LAST_KNOB_ACCENT_HEX != clean_accent_hex
+            or not os.path.exists(HEART_ICON_PATH)
+            or not os.path.exists(CIRCLE_ICON_PATH)
+        )
+        if needs_knobs and QApplication.instance() is not None:
             os.makedirs(os.path.dirname(HEART_ICON_PATH), exist_ok=True)
-            
-            accent_color = QColor(accent_hex)
-            
+
+            accent_color = QColor(clean_accent_hex)
+
             # 1. Generar tirador de corazón para la barra de reproducción
             pix = QPixmap(18, 18)
             pix.fill(Qt.GlobalColor.transparent)
             p = QPainter(pix)
             p.setRenderHint(QPainter.RenderHint.Antialiasing)
-            
+
             path = QPainterPath()
             path.moveTo(9, 15.5)
             path.cubicTo(1.5, 10, 0.5, 4.5, 4.5, 2.5)
             path.cubicTo(7.5, 1.0, 9, 3.8, 9, 3.8)
             path.cubicTo(9, 3.8, 10.5, 1.0, 13.5, 2.5)
             path.cubicTo(17.5, 4.5, 16.5, 10, 9, 15.5)
-            
+
             p.setBrush(accent_color)
             p.setPen(QPen(QColor("#ffffff"), 1.2))
             p.drawPath(path)
@@ -128,12 +138,13 @@ def get_main_style(accent_hex: str = "#ff1744", btn_gradient_effect: bool = Fals
             pix_c.fill(Qt.GlobalColor.transparent)
             p_c = QPainter(pix_c)
             p_c.setRenderHint(QPainter.RenderHint.Antialiasing)
-            
+
             p_c.setBrush(QColor("#ffffff"))
             p_c.setPen(QPen(accent_color, 2.0))
             p_c.drawEllipse(1, 1, 13, 13)
             p_c.end()
             pix_c.save(CIRCLE_ICON_PATH, "PNG")
+            _LAST_KNOB_ACCENT_HEX = clean_accent_hex
     except Exception as e:
         print(f"[Styles] Error generando iconos de tiradores: {e}")
 
