@@ -563,9 +563,15 @@ class DatabaseManager:
     def record_playback(
         self, track_meta: Dict[str, Any], timestamp: Optional[int] = None
     ) -> str:
-        """Registra síncronamente una reproducción validada (>10s) en el historial y contadores."""
-        if not track_meta or not track_meta.get("file_path"):
+        """Registra síncronamente una reproducción en el historial y contadores."""
+        if not track_meta:
             return ""
+        fpath = track_meta.get("file_path") or track_meta.get("path") or ""
+        if not fpath:
+            return ""
+        if "file_path" not in track_meta or not track_meta.get("file_path"):
+            track_meta = dict(track_meta)
+            track_meta["file_path"] = fpath
 
         now = int(timestamp or time.time())
         track_id = self.upsert_or_migrate_track(track_meta)

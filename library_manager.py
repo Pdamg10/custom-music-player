@@ -122,6 +122,10 @@ def read_track_metadata(file_path: str) -> Dict[str, Any]:
     album = UNKNOWN_ALBUM
     length_sec = 0
     art_url = ""
+    bitrate_kbps = 0
+    sample_rate = 0
+    channels = 0
+    ext_lower = os.path.splitext(file_path)[1].lower() if file_path else ""
 
     if not file_path or not os.path.exists(file_path):
         return {
@@ -152,15 +156,27 @@ def read_track_metadata(file_path: str) -> Dict[str, Any]:
                         album = tag.album.strip()
                     if tag.duration:
                         length_sec = int(tag.duration)
+                    if getattr(tag, "bitrate", None):
+                        bitrate_kbps = int(round(float(tag.bitrate)))
+                    if getattr(tag, "samplerate", None):
+                        sample_rate = int(tag.samplerate)
+                    if getattr(tag, "channels", None):
+                        channels = int(tag.channels)
             except Exception:
                 pass
 
-        if HAS_MUTAGEN and (length_sec == 0 or artist in (UNKNOWN_ARTIST, LOADING_METADATA) or title == base_name):
+        if HAS_MUTAGEN and (length_sec == 0 or bitrate_kbps == 0 or artist in (UNKNOWN_ARTIST, LOADING_METADATA) or title == base_name):
             try:
                 audio = mutagen.File(file_path)
                 if audio is not None:
                     if length_sec == 0 and getattr(audio.info, "length", 0):
                         length_sec = int(audio.info.length)
+                    if bitrate_kbps == 0 and getattr(audio.info, "bitrate", 0):
+                        bitrate_kbps = int(round(float(audio.info.bitrate) / 1000.0))
+                    if sample_rate == 0 and getattr(audio.info, "sample_rate", 0):
+                        sample_rate = int(audio.info.sample_rate)
+                    if channels == 0 and getattr(audio.info, "channels", 0):
+                        channels = int(audio.info.channels)
                     tags = getattr(audio, "tags", None)
                     if tags is None and hasattr(audio, "get"):
                         tags = audio
@@ -226,6 +242,15 @@ def read_track_metadata(file_path: str) -> Dict[str, Any]:
         except Exception:
             pass
 
+    audio_quality_tier = "standard"
+    if ext_lower in (".flac", ".wav", ".alac", ".aiff", ".aif"):
+        audio_quality_tier = "lossless"
+    elif bitrate_kbps > 0:
+        if ext_lower in (".opus", ".ogg", ".m4a", ".aac"):
+            audio_quality_tier = "low" if bitrate_kbps < 112 else ("standard" if bitrate_kbps < 192 else "high")
+        else:
+            audio_quality_tier = "low" if bitrate_kbps < 160 else ("standard" if bitrate_kbps < 256 else "high")
+
     return {
         "file_path": file_path,
         "title": title,
@@ -236,6 +261,11 @@ def read_track_metadata(file_path: str) -> Dict[str, Any]:
         "track_id": track_id,
         "file_mtime": file_mtime,
         "added_at": file_mtime,
+        "bitrate_kbps": bitrate_kbps,
+        "sample_rate": sample_rate,
+        "channels": channels,
+        "codec": ext_lower.lstrip("."),
+        "audio_quality_tier": audio_quality_tier,
     }
 
 

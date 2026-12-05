@@ -14,7 +14,8 @@ Retrofit baseline for `custom-music-player` (AIEF Level `L3`). Edit freely as th
 - `.gitignore`
 - `AGENTS.md` — AIEF root entry point
 - `assets/` — App icons (`icon.ico`, `icon.png`)
-- `audio_engine.py` — PyQt6 multimedia playback engine (local files + HTTP/HTTPS streams)
+- `audio_engine.py` — Native playback engine (`libmpv` primary with automatic `PyQt6` `QMediaPlayer` fallback) for local files and HTTP/HTTPS streams
+- `audio_enhancer.py` — Automatic track quality analyzer, live `QMediaDevices` output classifier (speaker/Bluetooth/wired), adaptive `lavfi` DSP builder, and `ctypes` `libmpv` backend
 - `build.sh` / `build_windows.bat` / `CustomMusicPlayer.spec` — PyInstaller build scripts
 - `config_manager.py` — Cross-platform JSON configuration (XDG / `%APPDATA%`)
 - `context/` — AIEF project knowledge base (`business/`, `tech/`, `experience/`)
@@ -42,7 +43,7 @@ Retrofit baseline for `custom-music-player` (AIEF Level `L3`). Edit freely as th
 - **Lyrics & Translation**: `lyrics_manager.py`, `letras_provider.py`, `lyrics_translator.py`
 - **OS Media Integration**: `mpris_server.py` (Linux), `win_media_client.py` (Windows)
 - **PyQt6 UI (`ui/`)**:
-  - Main views: `player_widget.py`, `expanded_view.py`, `music_home_view.py`, `lyrics_view_widget.py`
+  - Main views: `player_widget.py`, `expanded_view.py`, `music_home_view.py`, `lyrics_view_widget.py`, `kinetic_lyrics_widget.py`
   - Dialogs & menus: `add_link_dialog.py`, `personalization_dialog.py`, `context_menus.py`, `unified_mode_menu.py`
   - Custom widgets & helpers: `floating_nav.py`, `small_playlist.py`, `seek_slider.py`, `y2k_volume_slider.py`, `marquee_label.py`, `styles.py`, `color_extractor.py`, `font_manager.py`, `icon_manager.py`, `image_cache.py`
 

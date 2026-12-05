@@ -5,8 +5,15 @@ import time
 from typing import Optional, Dict, Any, List
 
 from PyQt6.QtCore import QObject, QTimer, pyqtSignal, pyqtSlot, QUrl
-from PyQt6.QtMultimedia import QMediaPlayer, QAudioOutput
+from PyQt6.QtMultimedia import QMediaDevices, QMediaPlayer, QAudioOutput
 
+from audio_enhancer import (
+    AudioOutputMonitor,
+    AudioQualityInfo,
+    MpvAudioBackend,
+    analyze_track_audio_quality,
+    build_mpv_af_chain,
+)
 from library_manager import scan_music_folder_fast, LibraryScannerThread, sort_tracks
 from config_manager import ConfigManager
 from database_manager import get_database_manager
@@ -33,9 +40,26 @@ class AudioEngine(QObject):
         self.config = config
         self.db = get_database_manager()
 
-        self.player = QMediaPlayer(self)
-        self.audio_output = QAudioOutput(self)
-        self.player.setAudioOutput(self.audio_output)
+        self._using_mpv: bool = False
+        self._dsp_track_gen: int = 0
+        self._current_quality: AudioQualityInfo = AudioQualityInfo(
+            tier="standard", bitrate_kbps=0, sample_rate=44100, channels=2, codec="audio"
+        )
+        self.output_monitor = AudioOutputMonitor(self)
+
+        try:
+            mpv_backend = MpvAudioBackend(self)
+            self.player = mpv_backend
+            self.audio_output = mpv_backend.audio_output_shim
+            self._using_mpv = True
+        except Exception as e:
+            print(f"[AudioEngine] libmpv no disponible ({e}); usando QMediaPlayer como respaldo.")
+            self.player = QMediaPlayer(self)
+            self.audio_output = QAudioOutput(self)
+            self.player.setAudioOutput(self.audio_output)
+            self._using_mpv = False
+
+        self.output_monitor.output_device_changed.connect(self._on_output_device_changed)
 
         self.playlist: List[Dict[str, Any]] = []
         self.shuffled_indices: List[int] = []
@@ -50,6 +74,7 @@ class AudioEngine(QObject):
         self.scanner_thread: Optional[LibraryScannerThread] = None
         self._last_pos_sec: int = -1
         self._playback_logged: bool = False
+        self._last_logged_key_ts: tuple[str, float] = ("", 0.0)
         self.remote_output_interceptor: Optional[Any] = None
         self._last_media_cmd: tuple[str, str, float] = ("", "", 0.0)
         self._save_index_timer = QTimer(self)
@@ -155,6 +180,81 @@ class AudioEngine(QObject):
         """Persiste en disco el índice actual tras agrupar cambios rápidos de pista."""
         self.config.set("current_index", self.current_index)
 
+    def _apply_adaptive_dsp(self, quality: AudioQualityInfo) -> None:
+        """Aplica la cadena DSP automática en caliente (0 ms, sin corte) según calidad × salida."""
+        self._current_quality = quality
+        if not self._using_mpv or not hasattr(self.player, "set_audio_filters"):
+            return
+        try:
+            af_chain = build_mpv_af_chain(quality, self.output_monitor.device_type)
+            self.player.set_audio_filters(af_chain)
+        except Exception as e:
+            print(f"[AudioEngine] Error aplicando DSP adaptativo: {e}")
+
+    @pyqtSlot(str, str)
+    def _on_output_device_changed(self, device_type: str, device_name: str) -> None:
+        """Re-adapta el DSP en vivo al conectar/desconectar parlantes, Bluetooth o cable."""
+        if self._using_mpv:
+            self._apply_adaptive_dsp(self._current_quality)
+        else:
+            try:
+                default_dev = QMediaDevices.defaultAudioOutput()
+                if default_dev and not default_dev.isNull() and hasattr(self.audio_output, "setDevice"):
+                    self.audio_output.setDevice(default_dev)
+            except Exception:
+                pass
+
+    def _schedule_track_dsp(self, file_path: str, track_meta: Dict[str, Any]) -> None:
+        """Analiza calidad de la pista sin bloquear la UI y adapta el DSP en vivo."""
+        self._dsp_track_gen += 1
+        gen = self._dsp_track_gen
+
+        # Si los metadatos ya traen calidad o es lossless evidente por extensión, aplicar al instante (0 ms)
+        pre_tier = str(track_meta.get("audio_quality_tier") or "").strip().lower()
+        ext = os.path.splitext(str(file_path or "").split("?")[0])[1].lower()
+        if pre_tier in ("low", "standard", "high", "lossless"):
+            quick_q = analyze_track_audio_quality(file_path, track_meta)
+            self._apply_adaptive_dsp(quick_q)
+            return
+
+        # Aplicar perfil seguro inicial de inmediato y refinar en hilo daemon (~1-2ms después)
+        initial_tier = "lossless" if ext in (".flac", ".wav", ".alac", ".aiff", ".aif") else "standard"
+        self._apply_adaptive_dsp(
+            AudioQualityInfo(
+                tier=initial_tier,
+                bitrate_kbps=int(track_meta.get("bitrate_kbps") or 0),
+                sample_rate=int(track_meta.get("sample_rate") or 44100),
+                channels=int(track_meta.get("channels") or 2),
+                codec=ext.lstrip(".") or "audio",
+            )
+        )
+
+        if not file_path or file_path.startswith("http://") or file_path.startswith("https://"):
+            return
+
+        meta_copy = dict(track_meta)
+
+        def _worker() -> None:
+            try:
+                q_info = analyze_track_audio_quality(file_path, meta_copy)
+                def _apply() -> None:
+                    if gen == self._dsp_track_gen:
+                        if 0 <= self.current_index < len(self.playlist):
+                            curr = self.playlist[self.current_index]
+                            if (curr.get("file_path") or "") == file_path:
+                                curr["bitrate_kbps"] = q_info.bitrate_kbps
+                                curr["sample_rate"] = q_info.sample_rate
+                                curr["channels"] = q_info.channels
+                                curr["audio_quality_tier"] = q_info.tier
+                                if q_info.replaygain_db is not None:
+                                    curr["replaygain_db"] = q_info.replaygain_db
+                        self._apply_adaptive_dsp(q_info)
+                QTimer.singleShot(0, _apply)
+            except Exception:
+                pass
+
+        threading.Thread(target=_worker, daemon=True).start()
+
     @pyqtSlot()
     def shutdown(self) -> None:
         """Cierre ordenado de los recursos del motor de audio y persistencia."""
@@ -162,6 +262,11 @@ class AudioEngine(QObject):
             self._save_index_timer.stop()
             self._flush_current_index()
         self.stop_scanner()
+        if hasattr(self.player, "shutdown"):
+            try:
+                self.player.shutdown()
+            except Exception as e:
+                print(f"[AudioEngine] Error cerrando backend de audio: {e}")
         try:
             self.db.shutdown(timeout=3.0)
         except Exception as e:
@@ -259,21 +364,25 @@ class AudioEngine(QObject):
         self._last_pos_sec = -1
         self._playback_logged = False
         track = self.playlist[index]
-        file_path = track.get("file_path", "")
+        file_path = track.get("file_path") or track.get("path") or ""
 
         is_url = file_path.startswith("http://") or file_path.startswith("https://")
         if is_url:
             self.current_metadata = track
+            self._schedule_track_dsp(file_path, track)
             self.player.setSource(QUrl(file_path))
             if auto_play:
                 self.player.play()
+                self._mark_playback_started()
             self._save_index_timer.start()
             self.metadata_changed.emit(track)
         elif os.path.exists(file_path):
             self.current_metadata = track
+            self._schedule_track_dsp(file_path, track)
             self.player.setSource(QUrl.fromLocalFile(file_path))
             if auto_play:
                 self.player.play()
+                self._mark_playback_started()
             self._save_index_timer.start()
             self.metadata_changed.emit(track)
             if not track.get("art_url") or track.get("artist") in ("Cargando metadatos...", "Artista desconocido"):
@@ -288,7 +397,7 @@ class AudioEngine(QObject):
         if isinstance(track_meta, dict):
             if "added_at" not in track_meta:
                 track_meta["added_at"] = time.time()
-            fp = track_meta.get("file_path") or ""
+            fp = track_meta.get("file_path") or track_meta.get("path") or ""
             if fp and os.path.exists(fp) and "file_mtime" not in track_meta:
                 try:
                     st = os.stat(fp)
@@ -601,6 +710,37 @@ class AudioEngine(QObject):
         self.config.set("shuffle", self.is_shuffle)
         self.shuffle_status_changed.emit(self.is_shuffle)
 
+    def _mark_playback_started(self, force_relog: bool = False) -> None:
+        """Registra el conteo inmediatamente al empezar a reproducirse la pista (manual, auto-avance, aleatorio o repetida)."""
+        if not self.current_metadata:
+            return
+        if self._playback_logged and not force_relog:
+            return
+        fpath = self.current_metadata.get("file_path") or self.current_metadata.get("path") or ""
+        if not fpath:
+            return
+
+        now = time.monotonic()
+        last_key, last_ts = self._last_logged_key_ts
+        if not force_relog and last_key == fpath and (now - last_ts) < 2.0:
+            self._playback_logged = True
+            return
+
+        self._playback_logged = True
+        self._last_logged_key_ts = (fpath, now)
+
+        # Actualizar contador en memoria inmediatamente para mantener sincronizado el estado/remote
+        new_count = int(self.current_metadata.get("play_count") or 0) + 1
+        self.current_metadata["play_count"] = new_count
+        if 0 <= self.current_index < len(self.playlist):
+            item = self.playlist[self.current_index]
+            if item is not self.current_metadata and (item.get("file_path") or item.get("path") or "") == fpath:
+                item["play_count"] = int(item.get("play_count") or 0) + 1
+
+        meta_snapshot = dict(self.current_metadata)
+        self._record_playback_async(meta_snapshot)
+        self.playback_recorded.emit(meta_snapshot)
+
     @pyqtSlot('qint64')
     def _on_position_changed(self, pos_ms: int) -> None:
         self.position_ms_changed.emit(max(0, int(pos_ms)))
@@ -611,17 +751,13 @@ class AudioEngine(QObject):
         length_sec = self.current_metadata.get("length_sec", max(0, self.player.duration() // 1000))
         self.position_changed.emit(pos_sec, length_sec)
 
-        # Hook de persistencia con umbral anti-skip (>10s o >50% en pistas muy cortas)
+        # Respaldo inmediato si la reproducción ya comenzó y aún no se había marcado
         if (
             not self._playback_logged
             and self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState
             and self.current_metadata
         ):
-            threshold_met = pos_sec >= 10 or (length_sec > 0 and pos_sec >= max(3, length_sec // 2))
-            if threshold_met:
-                self._playback_logged = True
-                self._record_playback_async(dict(self.current_metadata))
-                self.playback_recorded.emit(dict(self.current_metadata))
+            self._mark_playback_started()
 
     def _record_playback_async(self, track_meta: dict) -> None:
         """Despacha el guardado en la cola persistente del DatabaseManager."""
@@ -642,6 +778,8 @@ class AudioEngine(QObject):
             QMediaPlayer.PlaybackState.PlayingState: "Playing",
             QMediaPlayer.PlaybackState.PausedState: "Paused",
         }.get(state, "Stopped")
+        if state == QMediaPlayer.PlaybackState.PlayingState and not self._playback_logged and self.current_metadata:
+            self._mark_playback_started()
         self.playback_status_changed.emit(status_str)
 
     @pyqtSlot(QMediaPlayer.Error, str)
@@ -728,8 +866,11 @@ class AudioEngine(QObject):
             self._stream_retry_count = 0
 
             if self.loop_status == "Track":
+                self._playback_logged = False
+                self._last_pos_sec = -1
                 self.player.setPosition(0)
                 self.player.play()
+                self._mark_playback_started(force_relog=True)
             elif self.loop_status == "Playlist":
                 self.next()
             elif self.is_shuffle:

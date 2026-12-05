@@ -1340,7 +1340,8 @@ class MusicHomeView(QWidget):
         self.accent_color = accent_color
         self.audio_engine = audio_engine
         self.db = get_database_manager()
-        self.active_top_tab = "artists"  # "artists" o "albums"
+        self.active_top_tab = "tracks"  # "tracks", "artists" o "albums"
+        self._stats_dirty: bool = False
         self._current_playlist_cols: int = 5
 
         # Debounce para la búsqueda en tiempo real (80-100ms)
@@ -1565,7 +1566,13 @@ class MusicHomeView(QWidget):
 
         header_layout.addSpacing(14)
 
-        # Tabs tipo pastilla: Artistas / Álbumes
+        # Tabs tipo pastilla: Canciones / Artistas / Álbumes
+        self.btn_tab_tracks = QPushButton("Canciones", self.page_home)
+        self.btn_tab_tracks.setFixedHeight(28)
+        self.btn_tab_tracks.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_tab_tracks.clicked.connect(lambda: self._set_top_tab("tracks"))
+        header_layout.addWidget(self.btn_tab_tracks)
+
         self.btn_tab_artists = QPushButton("Artistas", self.page_home)
         self.btn_tab_artists.setFixedHeight(28)
         self.btn_tab_artists.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -1668,13 +1675,22 @@ class MusicHomeView(QWidget):
                 QTimer.singleShot(1500, lambda w=r_w, s=orig_s: w.setStyleSheet(s) if w else None)
                 return
 
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        if getattr(self, "_stats_dirty", False) and self.content_stack.currentIndex() == 0:
+            self._stats_dirty = False
+            self._refresh_recents()
+            self._refresh_top_played()
+
     def on_playback_recorded(self, track_meta: dict) -> None:
-        """Slot reactivo en tiempo real al registrarse una reproducción válida (>10s)."""
-        QTimer.singleShot(120, self._refresh_live_stats)
+        """Slot reactivo en tiempo real al registrarse una reproducción."""
+        self._stats_dirty = True
+        QTimer.singleShot(180, self._refresh_live_stats)
 
     def _refresh_live_stats(self) -> None:
         """Actualiza automáticamente 'Recién escuchados' y 'Más escuchados' sin reiniciar la vista."""
         if self.isVisible() and self.content_stack.currentIndex() == 0:
+            self._stats_dirty = False
             self._refresh_recents()
             self._refresh_top_played()
 
@@ -1731,61 +1747,70 @@ class MusicHomeView(QWidget):
         clean_accent = self.accent_color.split(";")[0].strip() or "#ff1744"
         contrast = get_contrast_color(clean_accent)
 
-        if self.active_top_tab == "artists":
-            self.btn_tab_artists.setStyleSheet(f"""
-                QPushButton {{
-                    background-color: {clean_accent};
-                    color: {contrast};
-                    border-radius: 14px;
-                    padding: 2px 14px;
-                    font-size: 11px;
-                    font-weight: bold;
-                    border: none;
-                }}
-            """)
-            self.btn_tab_albums.setStyleSheet("""
-                QPushButton {{
-                    background-color: rgba(255, 255, 255, 0.08);
-                    color: #cbd5e1;
-                    border-radius: 14px;
-                    padding: 2px 14px;
-                    font-size: 11px;
-                    font-weight: bold;
-                    border: 1px solid rgba(255, 255, 255, 0.12);
-                }}
-                QPushButton:hover { background-color: rgba(255, 255, 255, 0.16); color: #ffffff; }
-            """)
-        else:
-            self.btn_tab_albums.setStyleSheet(f"""
-                QPushButton {{
-                    background-color: {clean_accent};
-                    color: {contrast};
-                    border-radius: 14px;
-                    padding: 2px 14px;
-                    font-size: 11px;
-                    font-weight: bold;
-                    border: none;
-                }}
-            """)
-            self.btn_tab_artists.setStyleSheet("""
-                QPushButton {{
-                    background-color: rgba(255, 255, 255, 0.08);
-                    color: #cbd5e1;
-                    border-radius: 14px;
-                    padding: 2px 14px;
-                    font-size: 11px;
-                    font-weight: bold;
-                    border: 1px solid rgba(255, 255, 255, 0.12);
-                }}
-                QPushButton:hover { background-color: rgba(255, 255, 255, 0.16); color: #ffffff; }
-            """)
+        active_tab_qss = f"""
+            QPushButton {{
+                background-color: {clean_accent};
+                color: {contrast};
+                border-radius: 14px;
+                padding: 2px 14px;
+                font-size: 11px;
+                font-weight: bold;
+                border: none;
+            }}
+        """
+        inactive_tab_qss = """
+            QPushButton {
+                background-color: rgba(255, 255, 255, 0.08);
+                color: #cbd5e1;
+                border-radius: 14px;
+                padding: 2px 14px;
+                font-size: 11px;
+                font-weight: bold;
+                border: 1px solid rgba(255, 255, 255, 0.12);
+            }
+            QPushButton:hover { background-color: rgba(255, 255, 255, 0.16); color: #ffffff; }
+        """
+
+        if hasattr(self, "btn_tab_tracks") and self.btn_tab_tracks:
+            self.btn_tab_tracks.setStyleSheet(active_tab_qss if self.active_top_tab == "tracks" else inactive_tab_qss)
+        self.btn_tab_artists.setStyleSheet(active_tab_qss if self.active_top_tab == "artists" else inactive_tab_qss)
+        self.btn_tab_albums.setStyleSheet(active_tab_qss if self.active_top_tab == "albums" else inactive_tab_qss)
 
         while self.top_layout.count():
             child = self.top_layout.takeAt(0)
             if child.widget():
                 child.widget().deleteLater()
 
-        if self.active_top_tab == "artists":
+        if self.active_top_tab == "tracks":
+            top_tracks = self.db.get_top_tracks(limit=20)
+            if not top_tracks:
+                empty = EmptyStateWidget(
+                    "🔥",
+                    "Sin estadísticas de canciones todavía",
+                    "Escucha tus canciones para descubrir tu top",
+                    height=190,
+                )
+                empty.setFixedWidth(400)
+                self.top_layout.addWidget(empty)
+                return
+
+            for rank, trk in enumerate(top_tracks, start=1):
+                plays = int(trk.get("play_count") or 0)
+                art_name = trk.get("artist") or UNKNOWN_ARTIST
+                card = MediaCard(
+                    data=trk,
+                    title=f"#{rank} {trk.get('title', 'Sin título')}",
+                    subtitle=f"{art_name} • {plays} repr.",
+                    art_url=trk.get("art_url", ""),
+                    accent_color=self.accent_color,
+                    is_circular=False,
+                    audio_engine=self.audio_engine,
+                    on_playlist_changed=self.refresh_all,
+                    parent=self.top_widget,
+                )
+                card.clicked.connect(self.play_track_requested.emit)
+                self.top_layout.addWidget(card)
+        elif self.active_top_tab == "artists":
             top_artists = self.db.get_top_artists(limit=15)
             if not top_artists:
                 empty = EmptyStateWidget(

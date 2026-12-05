@@ -3,12 +3,30 @@ from PyQt6.QtCore import Qt, pyqtSignal, QTimer, QPoint, QPropertyAnimation, QEa
 from PyQt6.QtGui import QFont, QMouseEvent, QActionGroup, QColor
 from PyQt6.QtWidgets import (
     QWidget, QLabel, QVBoxLayout, QHBoxLayout, QScrollArea,
-    QSizePolicy, QPushButton, QMenu, QProgressDialog, QGraphicsDropShadowEffect
+    QSizePolicy, QPushButton, QMenu, QProgressDialog, QGraphicsDropShadowEffect,
+    QStackedWidget,
 )
 from PyQt6 import sip
 from lyrics_manager import LyricLine, LyricsFetcherThread, to_romaji
 from lyrics_translator import get_lyrics_translator, SUPPORTED_LANGUAGES
 from performance_profile import get_performance_profile
+from ui.kinetic_lyrics_widget import KineticLyricsWidget
+
+LYRICS_VIEW_STYLES = [
+    ("classic", "📜 Clásico (Lista)"),
+    ("kinetic", "⚡ Cinético (Dinámico)"),
+    ("typewriter", "⌨️ Máquina Animada"),
+    ("essential", "🎬 Essential Graphics"),
+]
+
+_ANIMATED_LYRICS_STYLES = {"kinetic", "typewriter", "essential"}
+
+_STYLE_BUTTON_LABELS = {
+    "classic": "✨ Estilo",
+    "kinetic": "⚡ Cinético",
+    "typewriter": "⌨️ Máquina",
+    "essential": "🎬 Essential",
+}
 
 
 class LyricLineWidget(QLabel):
@@ -278,10 +296,12 @@ class LyricsTranslationWorker(QThread):
 class LyricsDisplayWidget(QWidget):
     """Contenedor de visualización y sincronización de letras para la vista En Reproducción con animación suave y traducción."""
     seek_requested = pyqtSignal(int)  # Salto de tiempo en milisegundos
+    view_style_changed = pyqtSignal(str)  # 'classic' | 'kinetic'
 
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
         self.accent_color: str = "#ff1744"
+        self.view_style: str = "classic"
         self.original_lyrics_lines: List[LyricLine] = []
         self.translated_lyrics_lines: List[LyricLine] = []
         self.romaji_lyrics_lines: List[str] = []
@@ -347,6 +367,13 @@ class LyricsDisplayWidget(QWidget):
         header_bar.addWidget(self.lbl_translation_status, stretch=1)
 
         header_bar.addStretch(1)
+
+        # Botón Estilo de Letras (menú extensible: Clásico / Cinético)
+        self.btn_lyrics_style = QPushButton("✨ Estilo", self)
+        self.btn_lyrics_style.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_lyrics_style.setToolTip("Cambiar estilo visual de las letras")
+        self.btn_lyrics_style.clicked.connect(self._show_lyrics_style_menu)
+        header_bar.addWidget(self.btn_lyrics_style)
 
         # Botón Recargar Letras (sin afectar componentes externos ni reproducción)
         self.btn_reload_lyrics = QPushButton("🔄", self)
@@ -414,7 +441,17 @@ class LyricsDisplayWidget(QWidget):
 
         self.scroll_area.setWidget(self.scroll_content)
         self.scroll_area.verticalScrollBar().sliderPressed.connect(self._on_user_scroll_start)
-        main_layout.addWidget(self.scroll_area)
+
+        # Stack de vistas de letras (0 = Clásico en lista, 1 = Cinético dinámico)
+        self.view_stack = QStackedWidget(self)
+        self.view_stack.setStyleSheet("background: transparent; border: none;")
+        self.view_stack.addWidget(self.scroll_area)
+
+        self.kinetic_widget = KineticLyricsWidget(self)
+        self.view_stack.addWidget(self.kinetic_widget)
+        self.view_stack.setCurrentIndex(0)
+
+        main_layout.addWidget(self.view_stack)
 
         self._update_header_styles()
 
@@ -443,6 +480,44 @@ class LyricsDisplayWidget(QWidget):
         btn_border = pal.get("btn_border", "rgba(255, 255, 255, 0.18)")
         btn_hover_bg = pal.get("btn_hover_bg", "rgba(255, 255, 255, 0.18)")
         btn_hover_col = pal.get("btn_hover_color", "#ffffff")
+
+        btn_st = getattr(self, 'btn_lyrics_style', None)
+        if btn_st and not sip.isdeleted(btn_st):
+            try:
+                if getattr(self, 'view_style', 'classic') != 'classic':
+                    act_bg = pal.get("btn_active_bg", "rgba(0, 229, 255, 0.25)")
+                    act_col = pal.get("btn_active_color", "#00e5ff")
+                    act_border = pal.get("btn_active_border", "#00e5ff")
+                    btn_st.setStyleSheet(f"""
+                        QPushButton {{
+                            background-color: {act_bg};
+                            color: {act_col};
+                            font-size: 11px;
+                            font-weight: bold;
+                            border: 1.5px solid {act_border};
+                            border-radius: 8px;
+                            padding: 4px 10px;
+                        }}
+                    """)
+                else:
+                    btn_st.setStyleSheet(f"""
+                        QPushButton {{
+                            background-color: {btn_bg};
+                            color: {btn_col};
+                            font-size: 11px;
+                            font-weight: bold;
+                            border: 1px solid {btn_border};
+                            border-radius: 8px;
+                            padding: 4px 10px;
+                        }}
+                        QPushButton:hover {{
+                            background-color: {btn_hover_bg};
+                            color: {btn_hover_col};
+                            border-color: {clean_accent};
+                        }}
+                    """)
+            except (RuntimeError, Exception):
+                pass
 
         btn_r = getattr(self, 'btn_reload_lyrics', None)
         if btn_r and not sip.isdeleted(btn_r):
@@ -566,6 +641,8 @@ class LyricsDisplayWidget(QWidget):
                 except (RuntimeError, Exception):
                     pass
         self.line_widgets = valid_widgets
+        if hasattr(self, 'kinetic_widget') and self.kinetic_widget:
+            self.kinetic_widget.set_cover_palette(self.cover_palette)
         self._update_header_styles()
 
     def set_accent_color(self, hex_color: str) -> None:
@@ -582,13 +659,90 @@ class LyricsDisplayWidget(QWidget):
                     except (RuntimeError, Exception):
                         pass
             self.line_widgets = valid_widgets
+            if hasattr(self, 'kinetic_widget') and self.kinetic_widget:
+                self.kinetic_widget.set_accent_color(clean_accent)
             self._update_header_styles()
 
     def set_font_family(self, font_family: str) -> None:
         if font_family:
             self.font_family = font_family
+            if hasattr(self, 'kinetic_widget') and self.kinetic_widget:
+                self.kinetic_widget.set_font_family(self.font_family)
             if self.line_widgets:
                 self._populate_lyrics_ui()
+
+    def _sync_kinetic_widget_data(self) -> None:
+        kw = getattr(self, 'kinetic_widget', None)
+        if not kw:
+            return
+        base_lines = self.original_lyrics_lines if self.original_lyrics_lines else self.lyrics_lines
+        dur_sec = int(self.current_meta.get("length_sec", 0) or self.current_meta.get("duration", 0) or 0)
+        kw.set_accent_color(self.accent_color)
+        kw.set_font_family(self.font_family)
+        kw.set_cover_palette(self.cover_palette)
+        kw.set_lyrics_data(
+            lines=base_lines,
+            translated=self.translated_lyrics_lines,
+            romaji=self.romaji_lyrics_lines,
+            is_synced=self.is_synced,
+            show_translation=self.is_showing_translation,
+            duration_sec=dur_sec,
+        )
+        if getattr(self, '_last_known_pos_ms', 0) > 0 and base_lines:
+            kw.update_position(self._last_known_pos_ms)
+
+    def set_view_style(self, style: str, emit_signal: bool = True) -> None:
+        valid_ids = {s_id for s_id, _ in LYRICS_VIEW_STYLES}
+        target = style if style in valid_ids else "classic"
+        self.view_style = target
+        is_animated = target in _ANIMATED_LYRICS_STYLES
+        if hasattr(self, 'view_stack') and self.view_stack:
+            self.view_stack.setCurrentIndex(1 if is_animated else 0)
+        if hasattr(self, 'btn_lyrics_style') and self.btn_lyrics_style:
+            self.btn_lyrics_style.setText(_STYLE_BUTTON_LABELS.get(target, "✨ Estilo"))
+        self._update_header_styles()
+        if is_animated:
+            if hasattr(self, 'kinetic_widget') and self.kinetic_widget:
+                self.kinetic_widget.set_visual_style(target)
+            self._sync_kinetic_widget_data()
+        elif getattr(self, '_last_known_pos_ms', 0) > 0 and self.line_widgets:
+            self.update_position(self._last_known_pos_ms)
+        if emit_signal:
+            self.view_style_changed.emit(target)
+
+    def _show_lyrics_style_menu(self) -> None:
+        menu = QMenu(self)
+        clean_accent = self.accent_color.split(';')[0].strip() if self.accent_color else "#ff1744"
+        menu.setStyleSheet(f"""
+            QMenu {{
+                background-color: #161826;
+                color: #ffffff;
+                border: 1px solid {clean_accent};
+                border-radius: 10px;
+                padding: 6px;
+                font-size: 12px;
+            }}
+            QMenu::item {{
+                padding: 7px 20px;
+                border-radius: 6px;
+            }}
+            QMenu::item:selected {{
+                background-color: {clean_accent};
+                color: #ffffff;
+            }}
+        """)
+
+        group = QActionGroup(menu)
+        group.setExclusive(True)
+        for style_id, label in LYRICS_VIEW_STYLES:
+            act = menu.addAction(label)
+            act.setCheckable(True)
+            act.setChecked(self.view_style == style_id)
+            act.triggered.connect(lambda checked, sid=style_id: self.set_view_style(sid, emit_signal=True))
+            group.addAction(act)
+
+        pos = self.btn_lyrics_style.mapToGlobal(QPoint(0, self.btn_lyrics_style.height() + 4))
+        menu.exec(pos)
 
     def reload_lyrics(self) -> None:
         """Fuerza la recarga limpia de letras para la pista actual sin afectar el audio ni otros componentes."""
@@ -718,6 +872,8 @@ class LyricsDisplayWidget(QWidget):
             eff.setColor(pal.get("shadow_color", QColor(0, 0, 0, 200)))
             lbl.setGraphicsEffect(eff)
         self.lines_layout.addWidget(lbl)
+        if hasattr(self, 'kinetic_widget') and self.kinetic_widget:
+            self.kinetic_widget.set_status_message(msg)
 
     def _populate_lyrics_ui(self) -> None:
         self._clear_layout()
@@ -762,6 +918,9 @@ class LyricsDisplayWidget(QWidget):
         # Espaciador inferior generoso para permitir centrar la última línea
         self.lines_layout.addSpacing(top_spacer_h)
 
+        # Sincronizar vista cinética con las líneas recién cargadas/traducidas
+        self._sync_kinetic_widget_data()
+
         # Reset estado activo y posición de scroll
         self.active_index = -1
         self.scroll_area.verticalScrollBar().setValue(0)
@@ -776,6 +935,10 @@ class LyricsDisplayWidget(QWidget):
         """Actualiza la línea activa y centra la vista en función del tiempo actual de reproducción."""
         self._last_known_pos_ms = max(0, int(pos_ms))
         if not self.isVisible():
+            return
+        if getattr(self, 'view_style', 'classic') in _ANIMATED_LYRICS_STYLES:
+            if hasattr(self, 'kinetic_widget') and self.kinetic_widget:
+                self.kinetic_widget.update_position(self._last_known_pos_ms)
             return
         base_lines = self.original_lyrics_lines if self.original_lyrics_lines else self.lyrics_lines
         if not base_lines or not self.line_widgets:
@@ -1204,7 +1367,7 @@ class LyricsDisplayWidget(QWidget):
         if pending is not None:
             self._pending_cover_palette = None
             self.set_cover_palette(pending)
-        if getattr(self, "_last_known_pos_ms", 0) > 0 and self.line_widgets:
+        if getattr(self, "_last_known_pos_ms", 0) > 0 and (self.line_widgets or self.lyrics_lines):
             self.update_position(self._last_known_pos_ms)
 
     def closeEvent(self, event) -> None:

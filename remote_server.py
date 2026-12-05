@@ -731,6 +731,9 @@ class RemoteConnectServer(QObject):
             "stream_path": f"/api/stream/{urllib.parse.quote(tid)}{q_tok}",
             "art_path": f"/api/art/{urllib.parse.quote(tid)}{q_tok}",
             "lyrics_path": f"/api/lyrics/{urllib.parse.quote(tid)}{q_tok}",
+            "bitrate_kbps": int(track.get("bitrate_kbps") or 0),
+            "sample_rate": int(track.get("sample_rate") or 0),
+            "audio_quality_tier": str(track.get("audio_quality_tier") or ""),
         }
 
     def _get_all_known_tracks_map(self) -> Dict[str, Dict[str, Any]]:

@@ -2391,6 +2391,7 @@ class ExpandedPageView(QWidget):
         # --- B. ÁREA CENTRAL (Letras Flotantes con Desenfoque o Espacio Abierto) ---
         self.lyrics_display_widget = LyricsDisplayWidget(self.np_overlay_widget)
         self.lyrics_display_widget.seek_requested.connect(self._on_lyrics_seek_requested)
+        self.lyrics_display_widget.view_style_changed.connect(self._on_lyrics_view_style_changed)
         self.lyrics_container = self.lyrics_display_widget
         self.lyrics_display_widget.setStyleSheet("background: transparent; border: none;")
         self.lyrics_display_widget.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
@@ -4012,6 +4013,8 @@ class ExpandedPageView(QWidget):
             self.set_scrim_opacity(config_dict["expanded_scrim_opacity"])
         if "expanded_show_lyrics" in config_dict:
             self.set_show_lyrics(config_dict["expanded_show_lyrics"])
+        if "lyrics_view_style" in config_dict and hasattr(self, 'lyrics_display_widget') and self.lyrics_display_widget:
+            self.lyrics_display_widget.set_view_style(config_dict["lyrics_view_style"], emit_signal=False)
         if "brand_name" in config_dict:
             self.set_brand_name(config_dict["brand_name"])
         if "font_family" in config_dict:
@@ -4131,6 +4134,10 @@ class ExpandedPageView(QWidget):
         icon_name = "pause" if is_playing else "play"
         if hasattr(self, 'np_btn_play') and self.np_btn_play:
             set_button_icon(self.np_btn_play, icon_name, clean_accent, 26)
+
+    def _on_lyrics_view_style_changed(self, style: str) -> None:
+        if self.config and hasattr(self.config, 'set_personalization'):
+            self.config.set_personalization("expanded", "lyrics_view_style", style)
 
     def _on_lyrics_seek_requested(self, time_ms: int) -> None:
         if getattr(self, 'duration_sec', 0) > 0:

@@ -63,6 +63,7 @@ DEFAULT_PERSONALIZATION = {
     "expanded_cover_fit": "full_bleed",
     "expanded_show_lyrics": True,
     "expanded_scrim_opacity": 0.65,
+    "lyrics_view_style": "classic",
 }
 
 PERSONALIZATION_KEYS = tuple(DEFAULT_PERSONALIZATION.keys())

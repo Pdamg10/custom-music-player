@@ -2,7 +2,7 @@
 
 ## Modules
 - **Application Bootstrap (`main.py`)**: Initializes `QApplication`, system tray, audio engine, database, config, and OS media integrations.
-- **Playback & Online Streams (`audio_engine.py`, `online_stream_manager.py`)**: Native `PyQt6.QtMultimedia` playback for local audio and direct HTTP/HTTPS streams; `yt-dlp` + `ffmpeg` pipeline for YouTube/Spotify streaming and 320 kbps MP3 offline downloads with embedded ID3 metadata and cover art.
+- **Playback & Online Streams (`audio_engine.py`, `audio_enhancer.py`, `online_stream_manager.py`)**: Native C `libmpv` backend via `ctypes` (zero extra pip deps, automatic fallback to `PyQt6.QtMultimedia` `QMediaPlayer`) with automatic invisible psychoacoustic DSP (`lavfi`) adapting in real time (0 ms hot-swap) to track audio quality (`low`/`standard`/`high`/`lossless` + ReplayGain) × output device (`speaker`/`bluetooth`/`wired` via `QMediaDevices`); `yt-dlp` + `ffmpeg` pipeline for YouTube/Spotify streaming and 320 kbps MP3 offline downloads with embedded ID3 metadata and cover art.
 - **Library & Persistence (`library_manager.py`, `database_manager.py`, `config_manager.py`, `performance_profile.py`)**:
   - Async directory scanning and metadata extraction (`tinytag`/`mutagen`).
   - Singleton `DatabaseManager` using thread-local SQLite connections (`WAL`, `foreign_keys = ON`, 64 MB cache, 256 MB mmap) and a dedicated daemon `DatabaseWriteWorker` consuming a FIFO `queue.Queue`.
