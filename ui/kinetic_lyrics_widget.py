@@ -4,8 +4,9 @@ Diseñado para máximo impacto visual y mínimo consumo de CPU:
 - Modo 'kinetic': golpes tipográficos cortos (1-2 palabras) con sólido + contorno hueco + capas.
 - Modo 'typewriter': máquina de escribir animada carácter por carácter con pop/brillo en
   el carácter recién escrito, cursor neón pulsante y barra de avance del verso.
-- Modo 'essential': motion graphics editorial (estilo Essential Graphics) con barra vertical
-  de acento desplegable, revelado con máscara deslizante (masked clip slide-up) y regla animada.
+- Modo 'essential': tipografía cinematográfica estilo Essential Graphics con aberración
+  cromática RGB (separación prismática rojo/verde/azul), enfoque óptico letra por letra,
+  jerarquía editorial con palabras acentuadas y partículas bokeh sutiles.
 - Los QTimer de animación se detienen automáticamente en reposo o cuando la vista está oculta.
 """
 
@@ -38,6 +39,82 @@ _SMALL_JOIN_WORDS = {
 }
 
 _STYLES_CYCLE = ("solid_slam", "hollow_outline", "layered_echo", "accent_split")
+
+# Partículas bokeh/polvo cinematográfico deterministas (cero asignaciones por frame)
+_ESSENTIAL_MOTES: Tuple[Tuple[float, float, float, float, float, int, bool], ...] = (
+    (0.08, 0.18, 2.2, 0.015, -0.018, 52, False),
+    (0.16, 0.72, 3.4, 0.012, -0.014, 38, True),
+    (0.24, 0.34, 1.8, 0.020, -0.010, 62, False),
+    (0.31, 0.84, 4.8, 0.009, -0.016, 28, True),
+    (0.42, 0.15, 2.6, 0.014, -0.012, 46, False),
+    (0.51, 0.64, 1.7, 0.018, -0.020, 58, False),
+    (0.58, 0.26, 6.2, 0.008, -0.011, 24, False),
+    (0.67, 0.78, 2.4, 0.016, -0.015, 48, True),
+    (0.74, 0.41, 3.8, 0.011, -0.013, 34, False),
+    (0.83, 0.21, 2.0, 0.019, -0.017, 56, True),
+    (0.89, 0.68, 5.2, 0.010, -0.012, 26, False),
+    (0.93, 0.36, 1.9, 0.015, -0.019, 50, False),
+    (0.12, 0.52, 2.8, 0.013, -0.011, 40, False),
+    (0.46, 0.88, 2.1, 0.017, -0.016, 44, True),
+)
+
+
+def _compose_essential_rows(text: str) -> List[List[Tuple[str, bool]]]:
+    """Divide un verso en 1-3 líneas editoriales centradas marcando palabras héroe con acento."""
+    clean = " ".join((text or "").strip().split())
+    if not clean:
+        return []
+
+    words = clean.split(" ")
+    n = len(words)
+
+    def _is_content(w: str) -> bool:
+        c = w.lower().strip(".,!?;:\"'()[]¡¿")
+        return len(c) >= 3 and c not in _SMALL_JOIN_WORDS
+
+    # Elegir índices de palabras héroe (1-2 palabras expresivas)
+    hero_indices = set()
+    if n == 1:
+        hero_indices.add(0)
+    elif n <= 3:
+        content = [i for i, w in enumerate(words) if _is_content(w)]
+        hero_indices.add(content[-1] if content else n - 1)
+    elif n <= 6:
+        # Destacar las últimas 1-2 palabras de contenido o el núcleo expresivo
+        content = [i for i, w in enumerate(words) if _is_content(w)]
+        if len(content) >= 2:
+            hero_indices.add(content[-1])
+            if content[-2] == content[-1] - 1 and len(words[content[-2]]) + len(words[content[-1]]) <= 14:
+                hero_indices.add(content[-2])
+        elif content:
+            hero_indices.add(content[0])
+        else:
+            hero_indices.add(n - 1)
+    else:
+        # En versos largos, destacar un núcleo central (1-2 palabras)
+        mid = n // 2
+        best = [i for i in range(max(1, mid - 1), min(n, mid + 2)) if _is_content(words[i])]
+        if best:
+            hero_indices.add(best[0])
+            if len(best) > 1 and best[1] == best[0] + 1:
+                hero_indices.add(best[1])
+        else:
+            hero_indices.add(mid)
+
+    tagged = [(w, idx in hero_indices) for idx, w in enumerate(words)]
+
+    # Armar 1, 2 o 3 renglones poéticos balanceados (estilo template Essential Graphics)
+    if n <= 4 and len(clean) <= 22:
+        return [tagged]
+    if n <= 7 and len(clean) <= 38:
+        split_at = max(1, n // 2)
+        return [tagged[:split_at], tagged[split_at:]]
+
+    # 3 renglones centrados (clásico stack editorial: corto / héroe / cierre)
+    c1 = max(1, round(n / 3.0))
+    c2 = max(c1 + 1, round((2.0 * n) / 3.0))
+    rows = [tagged[:c1], tagged[c1:c2], tagged[c2:]]
+    return [r for r in rows if r]
 
 
 def split_lyric_into_beats(text: str) -> List[str]:
@@ -171,7 +248,7 @@ class KineticLyricsWidget(QWidget):
         target = style if style in ("kinetic", "typewriter", "essential") else "kinetic"
         if self._visual_style != target:
             self._visual_style = target
-            self._anim_duration_sec = 0.44 if target == "essential" else 0.26
+            self._anim_duration_sec = 0.72 if target == "essential" else 0.26
             if target == "typewriter":
                 self._anim_timer.setInterval(max(self._perf.visualizer_interval_ms, 50))
             else:
@@ -339,7 +416,7 @@ class KineticLyricsWidget(QWidget):
             self._current_romaji_text = rom_txt
 
             if self._visual_style in ("typewriter", "essential"):
-                self._anim_duration_sec = 0.44 if self._visual_style == "essential" else 0.30
+                self._anim_duration_sec = 0.72 if self._visual_style == "essential" else 0.30
                 if self.isVisible():
                     self._anim_progress = 0.0
                     self._anim_start_ts = time.monotonic()
@@ -697,7 +774,7 @@ class KineticLyricsWidget(QWidget):
         self._draw_footer(p, w, h, stage_h + 4.0, qc_accent)
 
     def _paint_essential_graphics(self, p: QPainter, w: float, h: float, qc_accent: QColor) -> None:
-        """Estilo Essential Graphics: motion title editorial con barra de acento, máscara deslizante y regla animada."""
+        """Estilo Essential Graphics cinematográfico: aberración cromática RGB, enfoque óptico y partículas bokeh."""
         full_text = self._current_line_text
         if not full_text:
             msg = self._status_message or (self._next_line_text if self._next_line_text else "♪ ...")
@@ -707,163 +784,201 @@ class KineticLyricsWidget(QWidget):
             return
 
         t_raw = self._anim_progress
-        t_rail = _ease_out_cubic(min(1.0, t_raw / 0.55))
-        t_rule = _ease_out_cubic(max(0.0, min(1.0, (t_raw - 0.18) / 0.62)))
-        t_sub = _ease_out_cubic(max(0.0, min(1.0, (t_raw - 0.25) / 0.75)))
-
-        line_dur = max(500, self._line_end_ms - self._line_start_ms)
+        line_dur = max(600, self._line_end_ms - self._line_start_ms)
         line_prog = min(1.0, max(0.0, (self._last_pos_ms - self._line_start_ms) / float(line_dur)))
 
-        # Tarjeta editorial flotante centrada
-        card_w = min(w - 40.0, 560.0)
-        card_x = (w - card_w) * 0.5
-        inner_x = card_x + 24.0
-        inner_w = max(140.0, card_w - 40.0)
+        # Suave salida prismática en el último 10% del verso
+        exit_t = max(0.0, (line_prog - 0.90) / 0.10) if line_prog > 0.90 else 0.0
+        exit_ease = exit_t * exit_t
 
-        # Calcular tipografía principal limpia (moderna editorial)
-        base_pt = max(15.0, min(25.0, card_w * 0.044, h * 0.095))
-        font = QFont(self._font_family, int(base_pt), QFont.Weight.ExtraBold)
-        fm = QFontMetricsF(font)
-        wrapped = self._wrap_text_lines(full_text, font, inner_w)
-        while len(wrapped) > 3 and font.pointSizeF() > 13.0:
-            font.setPointSizeF(font.pointSizeF() - 1.5)
-            fm = QFontMetricsF(font)
-            wrapped = self._wrap_text_lines(full_text, font, inner_w)
-
-        line_h = fm.height() * 1.18
-        text_block_h = line_h * max(1, len(wrapped))
-        has_sub = bool(self._current_romaji_text or self._current_sub_text)
-        sub_h = (22.0 if self._current_romaji_text else 0.0) + (30.0 if self._current_sub_text else 0.0)
-        card_h = min(h - 68.0, 34.0 + text_block_h + (16.0 + sub_h if has_sub else 12.0) + 14.0)
-        card_y = max(36.0, (h - card_h) * 0.48)
-
-        # Verso anterior arriba como contexto editorial tenue
-        if self._prev_line_text and card_y > 32.0:
-            p.save()
-            p.setOpacity(0.32)
-            p.setFont(QFont(self._font_family, 9, QFont.Weight.Medium))
-            p.setPen(QColor(255, 255, 255, 210))
-            p.drawText(
-                QRectF(card_x + 12.0, card_y - 26.0, card_w - 24.0, 20.0),
-                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter | Qt.TextFlag.TextSingleLine,
-                self._prev_line_text,
-            )
-            p.restore()
-
-        # Placa glass motion-graphics (borde izquierdo limpio + gradiente sutil)
+        # 1. Atmósfera sutil: barrido de luz cálida diagonal + partículas bokeh flotantes
         p.save()
-        p.setOpacity(0.25 + 0.75 * t_rail)
-        plate_rect = QRectF(card_x, card_y, card_w, card_h)
-        grad = QLinearGradient(card_x, card_y, card_x + card_w, card_y)
-        grad.setColorAt(0.0, QColor(12, 16, 28, 168))
-        grad.setColorAt(0.75, QColor(12, 16, 28, 118))
-        grad.setColorAt(1.0, QColor(12, 16, 28, 48))
-        p.setPen(QPen(QColor(255, 255, 255, 26), 1.0))
-        p.setBrush(QBrush(grad))
-        p.drawRoundedRect(plate_rect, 12.0, 12.0)
-
-        # Barra de acento vertical animada (Accent Rail desplegándose desde el centro)
-        rail_h = (card_h - 16.0) * t_rail
-        rail_y = card_y + (card_h - rail_h) * 0.5
+        light_grad = QLinearGradient(0.0, 0.0, w, h)
+        light_grad.setColorAt(0.0, QColor(qc_accent.red(), qc_accent.green(), qc_accent.blue(), 22))
+        light_grad.setColorAt(0.38, QColor(195, 160, 75, 18))
+        light_grad.setColorAt(0.65, QColor(0, 0, 0, 0))
+        light_grad.setColorAt(1.0, QColor(qc_accent.red(), qc_accent.green(), qc_accent.blue(), 16))
         p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QBrush(qc_accent))
-        p.drawRoundedRect(QRectF(card_x + 7.0, rail_y, 4.5, max(4.0, rail_h)), 2.2, 2.2)
+        p.setBrush(QBrush(light_grad))
+        p.drawRoundedRect(QRectF(2.0, 2.0, w - 4.0, h - 4.0), 15.0, 15.0)
 
-        # Micro-etiqueta superior estilo Essential Graphics ("● VERSO 04")
-        tag_y = card_y + 10.0
-        p.setBrush(QBrush(qc_accent))
-        p.drawEllipse(QPointF(inner_x + 3.5, tag_y + 6.5), 3.0, 3.0)
-        f_tag = QFont(self._font_family, 8, QFont.Weight.Bold)
-        f_tag.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, 1.4)
-        p.setFont(f_tag)
-        p.setPen(qc_accent.lighter(140))
-        verse_num = max(1, self._active_line_idx + 1)
-        p.drawText(
-            QRectF(inner_x + 12.0, tag_y, 160.0, 14.0),
-            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
-            f"LYRIC • {verse_num:02d}",
-        )
+        if not self._perf.is_low_resource:
+            drift = (self._active_line_idx * 0.37) + line_prog
+            for nx, ny, rad, sx, sy, alpha, is_warm in _ESSENTIAL_MOTES:
+                px = ((nx + drift * sx) % 1.0) * w
+                py = ((ny + drift * sy) % 1.0) * h
+                col = QColor(255, 226, 165, alpha) if is_warm else QColor(255, 255, 255, alpha)
+                p.setBrush(QBrush(col))
+                p.drawEllipse(QPointF(px, py), rad, rad)
         p.restore()
 
-        # Texto principal con Masked Slide-Up Reveal (stagger por renglón)
-        text_top = card_y + 28.0
-        for row_idx, row_txt in enumerate(wrapped):
-            stagger = row_idx * 0.12
-            row_t = _ease_out_cubic(max(0.0, min(1.0, (t_raw - stagger) / max(0.25, 0.72 - stagger * 0.5))))
-            row_rect = QRectF(inner_x, text_top + row_idx * line_h, inner_w, line_h + 2.0)
-            slide_y = (1.0 - row_t) * (line_h * 0.85)
+        has_footer = bool(self._current_sub_text or self._current_romaji_text or self._next_line_text)
+        stage_h = h * (0.72 if has_footer else 0.88)
+        avail_w = max(180.0, w - 56.0)
 
-            p.save()
-            p.setClipRect(row_rect)
-            p.setOpacity(max(0.05, row_t))
-            p.setFont(font)
-            baseline_y = row_rect.top() + fm.ascent() + slide_y
-            p.setPen(QColor(0, 0, 0, 185))
-            p.drawText(QPointF(inner_x + 1.5, baseline_y + 1.8), row_txt)
-            p.setPen(QColor("#ffffff"))
-            p.drawText(QPointF(inner_x, baseline_y), row_txt)
-            p.restore()
+        rows = _compose_essential_rows(full_text)
+        if not rows:
+            return
 
-        # Regla horizontal animada debajo del texto principal
-        rule_y = text_top + text_block_h + 6.0
-        rule_w = inner_w * t_rule
-        p.setPen(Qt.PenStyle.NoPen)
-        rule_grad = QLinearGradient(inner_x, rule_y, inner_x + max(1.0, rule_w), rule_y)
-        rule_grad.setColorAt(0.0, qc_accent)
-        rule_grad.setColorAt(1.0, QColor(qc_accent.red(), qc_accent.green(), qc_accent.blue(), 20))
-        p.setBrush(QBrush(rule_grad))
-        p.drawRoundedRect(QRectF(inner_x, rule_y, rule_w, 2.0), 1.0, 1.0)
+        # 2. Calcular tamaño base responsivo según lienzo y longitud máxima de renglón
+        base_pt = max(18.0, min(42.0, avail_w * 0.082, stage_h * (0.24 if len(rows) == 1 else (0.19 if len(rows) == 2 else 0.155))))
 
-        # Subtítulos (Romaji + Traducción) con masked reveal debajo de la regla
-        cur_sub_y = rule_y + 6.0
-        if self._current_romaji_text:
-            r_rect = QRectF(inner_x, cur_sub_y, inner_w, 20.0)
-            p.save()
-            p.setClipRect(r_rect)
-            p.setOpacity(t_sub)
-            p.setFont(QFont(self._font_family, 10, QFont.Weight.DemiBold))
-            p.setPen(QColor(255, 224, 130, 235))
-            p.drawText(
-                QRectF(inner_x, cur_sub_y + (1.0 - t_sub) * 14.0, inner_w, 20.0),
-                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter | Qt.TextFlag.TextSingleLine,
-                self._current_romaji_text,
-            )
-            p.restore()
-            cur_sub_y += 20.0
+        def _make_font(pt: float, is_hero: bool) -> QFont:
+            f = QFont(self._font_family, int(round(pt)), QFont.Weight.Black if is_hero else QFont.Weight.ExtraBold)
+            f.setPointSizeF(pt)
+            f.setItalic(True)
+            f.setLetterSpacing(QFont.SpacingType.PercentageSpacing, 102.0)
+            return f
 
-        if self._current_sub_text:
-            s_rect = QRectF(inner_x, cur_sub_y, inner_w, 28.0)
-            p.save()
-            p.setClipRect(s_rect)
-            p.setOpacity(t_sub)
-            f_sub = QFont(self._font_family, 11, QFont.Weight.Bold)
-            f_sub.setItalic(True)
-            p.setFont(f_sub)
-            p.setPen(qc_accent.lighter(142))
-            p.drawText(
-                QRectF(inner_x, cur_sub_y + (1.0 - t_sub) * 16.0, inner_w, 28.0),
-                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter | Qt.TextFlag.TextWordWrap,
-                self._current_sub_text,
-            )
-            p.restore()
+        # Ajustar iterativamente para que ningún renglón desborde el ancho ni la altura disponible
+        for _ in range(16):
+            max_row_w = 0.0
+            total_block_h = 0.0
+            for row_tokens in rows:
+                row_has_hero = any(is_h for _, is_h in row_tokens)
+                rw = 0.0
+                rh = 0.0
+                for tok_idx, (word, is_hero) in enumerate(row_tokens):
+                    f_tok = _make_font(base_pt * (1.22 if is_hero else 1.0), is_hero)
+                    fm_tok = QFontMetricsF(f_tok)
+                    txt = word + (" " if tok_idx < len(row_tokens) - 1 else "")
+                    rw += fm_tok.horizontalAdvance(txt)
+                    rh = max(rh, fm_tok.height())
+                max_row_w = max(max_row_w, rw)
+                total_block_h += rh * (1.14 if row_has_hero else 1.08)
+            if max_row_w <= avail_w * 0.90 and total_block_h <= stage_h * 0.80:
+                break
+            if base_pt <= 14.0:
+                break
+            base_pt = max(14.0, base_pt * 0.89)
 
-        # Barra inferior de barrido de tiempo del verso actual
-        bar_y = card_y + card_h - 3.5
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QBrush(QColor(255, 255, 255, 22)))
-        p.drawRoundedRect(QRectF(card_x + 12.0, bar_y, card_w - 24.0, 2.5), 1.2, 1.2)
-        p.setBrush(QBrush(qc_accent))
-        p.drawRoundedRect(QRectF(card_x + 12.0, bar_y, (card_w - 24.0) * line_prog, 2.5), 1.2, 1.2)
+        # Medir geometría final de cada renglón
+        row_layouts: List[Tuple[List[Tuple[str, bool, QFont, QFontMetricsF, float]], float, float, float]] = []
+        total_h = 0.0
+        for row_tokens in rows:
+            measured_tokens = []
+            row_w = 0.0
+            row_h = 0.0
+            row_ascent = 0.0
+            for tok_idx, (word, is_hero) in enumerate(row_tokens):
+                f_tok = _make_font(base_pt * (1.22 if is_hero else 1.0), is_hero)
+                fm_tok = QFontMetricsF(f_tok)
+                txt = word + (" " if tok_idx < len(row_tokens) - 1 else "")
+                adv = fm_tok.horizontalAdvance(txt)
+                measured_tokens.append((txt, is_hero, f_tok, fm_tok, adv))
+                row_w += adv
+                row_h = max(row_h, fm_tok.height())
+                row_ascent = max(row_ascent, fm_tok.ascent())
+            line_step = row_h * 1.12
+            row_layouts.append((measured_tokens, row_w, line_step, row_ascent))
+            total_h += line_step
 
-        # Preview del siguiente verso debajo de la tarjeta
-        if self._next_line_text and (card_y + card_h + 26.0) < h:
-            p.setFont(QFont(self._font_family, 9, QFont.Weight.Medium))
-            p.setPen(QColor(255, 255, 255, 118))
-            p.drawText(
-                QRectF(card_x + 12.0, card_y + card_h + 8.0, card_w - 24.0, 20.0),
-                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter | Qt.TextFlag.TextSingleLine,
-                f"▸ {self._next_line_text}",
-            )
+        # 3. Cámara con respiración cinemática suave (zoom 1.00 -> 1.045)
+        cam_scale = 0.985 + 0.055 * line_prog
+        cx = w * 0.5
+        cy = stage_h * 0.52
+
+        p.save()
+        p.translate(cx, cy)
+        p.scale(cam_scale, cam_scale)
+        p.translate(-cx, -cy)
+
+        # Color héroe luminoso (menta/acento vibrante que contraste sobre oscuro)
+        hero_col = qc_accent.lighter(128)
+        if hero_col.lightness() < 145:
+            hero_col = QColor("#3ef0a5")
+        c_red = QColor(255, 28, 72)
+        c_green = QColor(0, 255, 138)
+        c_blue = QColor(22, 138, 255)
+
+        total_chars = max(1, sum(len(tok[0]) for layout in row_layouts for tok in layout[0]))
+        char_cursor = 0
+        cur_y = (stage_h - total_h) * 0.52
+
+        rest_rgb = max(1.6, min(3.0, base_pt * 0.068))
+        max_entry_rgb = max(9.0, min(20.0, base_pt * 0.44))
+
+        for measured_tokens, row_w, line_step, row_ascent in row_layouts:
+            cur_x = (w - row_w) * 0.5
+            baseline_y = cur_y + row_ascent
+
+            for txt, is_hero, f_tok, fm_tok, _tok_adv in measured_tokens:
+                p.setFont(f_tok)
+                main_col = hero_col if is_hero else QColor("#ffffff")
+
+                for ch in txt:
+                    ch_adv = fm_tok.horizontalAdvance(ch)
+                    if ch == " ":
+                        cur_x += ch_adv
+                        char_cursor += 1
+                        continue
+
+                    # Enfoque óptico escalonado letra por letra con micro-variación orgánica
+                    norm_idx = char_cursor / float(max(1, total_chars))
+                    jitter = ((char_cursor * 37 + self._active_line_idx * 17) % 7 - 3) * 0.018
+                    ch_delay = max(0.0, min(0.56, norm_idx * 0.48 + jitter))
+                    local_raw = max(0.0, min(1.0, (t_raw - ch_delay) / max(0.24, 1.0 - ch_delay)))
+                    focus_t = _ease_out_cubic(local_raw)
+                    unfocus = 1.0 - focus_t
+
+                    # Separación prismática RGB: ancha en entrada/salida -> fina y nítida en foco
+                    rgb_dx = rest_rgb + (max_entry_rgb * (unfocus ** 1.35)) + (exit_ease * max_entry_rgb * 0.55)
+                    rgb_dy = rgb_dx * 0.16
+                    drift_x = -unfocus * (base_pt * 0.32)
+                    ch_scale = 1.0 + unfocus * 0.14
+                    base_alpha = max(0.0, min(1.0, (0.10 + 0.90 * focus_t) * (1.0 - 0.58 * exit_ease)))
+
+                    draw_x = cur_x + drift_x
+                    ch_cx = draw_x + ch_adv * 0.5
+                    ch_cy = baseline_y - row_ascent * 0.35
+
+                    p.save()
+                    if abs(ch_scale - 1.0) > 0.004:
+                        p.translate(ch_cx, ch_cy)
+                        p.scale(ch_scale, ch_scale)
+                        p.translate(-ch_cx, -ch_cy)
+
+                    # Capas RGB de aberración cromática
+                    rgb_alpha = base_alpha * (0.48 + 0.42 * min(1.0, unfocus + exit_ease))
+                    p.setOpacity(rgb_alpha * 0.85)
+                    p.setPen(c_red)
+                    p.drawText(QPointF(draw_x - rgb_dx, baseline_y - rgb_dy), ch)
+
+                    p.setOpacity(rgb_alpha * 0.70)
+                    p.setPen(c_green)
+                    p.drawText(QPointF(draw_x + rgb_dx * 0.25, baseline_y + rgb_dy * 0.5), ch)
+
+                    p.setOpacity(rgb_alpha * 0.90)
+                    p.setPen(c_blue)
+                    p.drawText(QPointF(draw_x + rgb_dx, baseline_y + rgb_dy), ch)
+
+                    # Halo óptico desenfocado mientras la letra entra en foco (sin QGraphicsBlurEffect)
+                    if unfocus > 0.06 and not self._perf.is_low_resource:
+                        blur_spread = unfocus * max(3.5, base_pt * 0.22)
+                        p.setOpacity(base_alpha * unfocus * 0.36)
+                        p.setPen(main_col)
+                        p.drawText(QPointF(draw_x - blur_spread, baseline_y), ch)
+                        p.drawText(QPointF(draw_x + blur_spread, baseline_y), ch)
+
+                    # Sombra de contraste + letra principal nítida
+                    p.setOpacity(base_alpha * 0.72)
+                    p.setPen(QColor(0, 0, 0, 195))
+                    p.drawText(QPointF(draw_x + 1.4, baseline_y + 1.8), ch)
+
+                    p.setOpacity(base_alpha)
+                    p.setPen(main_col)
+                    p.drawText(QPointF(draw_x, baseline_y), ch)
+                    p.restore()
+
+                    cur_x += ch_adv
+                    char_cursor += 1
+
+            cur_y += line_step
+
+        p.restore()
+
+        # 4. Pie limpio: Romaji + Traducción + Preview sutil del siguiente verso
+        self._draw_footer(p, w, h, stage_h + 2.0, qc_accent)
 
     def paintEvent(self, event: Any) -> None:
         p = QPainter(self)

@@ -95,22 +95,33 @@ def build_mode_pill_style(
             f"QPushButton:pressed {{ background-color: rgba(255, 255, 255, 0.28); color: #ffffff; }}"
         )
 
-_LAST_KNOB_ACCENT_HEX: str = ""
+_GENERATED_KNOB_HEXES: set = set()
+
+
+def _get_knob_paths(clean_accent_hex: str) -> tuple[str, str]:
+    safe_tag = clean_accent_hex.lstrip("#").lower()
+    if not safe_tag or not all(c in "0123456789abcdef" for c in safe_tag):
+        safe_tag = "ff1744"
+    heart_p = os.path.join(CONFIG_DIR, f"heart_knob_{safe_tag}.png")
+    circle_p = os.path.join(CONFIG_DIR, f"circle_knob_{safe_tag}.png")
+    return heart_p, circle_p
 
 
 def get_main_style(accent_hex: str = "#ff1744", btn_gradient_effect: bool = False, gradient_colors: list = None, font_family: str = "Sans Serif") -> str:
-    global _LAST_KNOB_ACCENT_HEX
     clean_font = font_family or "Sans Serif"
     clean_accent_hex = (accent_hex or "#ff1744").split(';')[0].strip() or "#ff1744"
+    heart_icon_path, circle_icon_path = _get_knob_paths(clean_accent_hex)
     try:
         from PyQt6.QtWidgets import QApplication
         needs_knobs = (
-            _LAST_KNOB_ACCENT_HEX != clean_accent_hex
-            or not os.path.exists(HEART_ICON_PATH)
-            or not os.path.exists(CIRCLE_ICON_PATH)
+            clean_accent_hex not in _GENERATED_KNOB_HEXES
+            and (
+                not os.path.exists(heart_icon_path)
+                or not os.path.exists(circle_icon_path)
+            )
         )
         if needs_knobs and QApplication.instance() is not None:
-            os.makedirs(os.path.dirname(HEART_ICON_PATH), exist_ok=True)
+            os.makedirs(os.path.dirname(heart_icon_path), exist_ok=True)
 
             accent_color = QColor(clean_accent_hex)
 
@@ -131,7 +142,7 @@ def get_main_style(accent_hex: str = "#ff1744", btn_gradient_effect: bool = Fals
             p.setPen(QPen(QColor("#ffffff"), 1.2))
             p.drawPath(path)
             p.end()
-            pix.save(HEART_ICON_PATH, "PNG")
+            pix.save(heart_icon_path, "PNG")
 
             # 2. Generar tirador circular perfecto para la barra de volumen
             pix_c = QPixmap(16, 16)
@@ -143,10 +154,12 @@ def get_main_style(accent_hex: str = "#ff1744", btn_gradient_effect: bool = Fals
             p_c.setPen(QPen(accent_color, 2.0))
             p_c.drawEllipse(1, 1, 13, 13)
             p_c.end()
-            pix_c.save(CIRCLE_ICON_PATH, "PNG")
-            _LAST_KNOB_ACCENT_HEX = clean_accent_hex
+            pix_c.save(circle_icon_path, "PNG")
+        if os.path.exists(heart_icon_path) and os.path.exists(circle_icon_path):
+            _GENERATED_KNOB_HEXES.add(clean_accent_hex)
     except Exception as e:
         print(f"[Styles] Error generando iconos de tiradores: {e}")
+        heart_icon_path, circle_icon_path = HEART_ICON_PATH, CIRCLE_ICON_PATH
 
     accent_qcol = QColor(accent_hex)
     h, s, v, a = accent_qcol.getHsv()
@@ -264,7 +277,7 @@ def get_main_style(accent_hex: str = "#ff1744", btn_gradient_effect: bool = Fals
         border-radius: 3px;
     }}
     QSlider#ProgressBar::handle:horizontal {{
-        image: url("{HEART_ICON_PATH}");
+        image: url("{heart_icon_path.replace(os.sep, '/')}");
         width: 18px;
         height: 18px;
         margin: -6px 0;
@@ -282,7 +295,7 @@ def get_main_style(accent_hex: str = "#ff1744", btn_gradient_effect: bool = Fals
         border-radius: 2px;
     }}
     QSlider#VolumeSlider::handle:horizontal {{
-        image: url("{CIRCLE_ICON_PATH}");
+        image: url("{circle_icon_path.replace(os.sep, '/')}");
         width: 16px;
         height: 16px;
         margin: -5px 0;

@@ -1690,28 +1690,71 @@ class FloatingMusicPlayer(QWidget):
         else:
             self._apply_expanded_mode_style()
 
-    def _apply_button_style(self) -> None:
-        self._last_dynamic_style_key = ()
-        self._apply_normal_mode_style(sync_status_buttons=False)
-        self._apply_compact_mode_style(sync_status_buttons=False)
-        self._apply_expanded_mode_style()
+    def _apply_page_stylesheet(self, mode: str) -> None:
+        """Aplica el QSS de tema únicamente a la página del modo indicado para evitar re-pulido global del árbol."""
+        page_map = {
+            "normal": getattr(self, 'normal_page', None),
+            "compact": getattr(self, 'compact_page', None),
+            "expanded": getattr(self, 'expanded_page', None),
+        }
+        target_page = page_map.get(mode)
+        if target_page is None:
+            return
 
-        active_p = self.config.get_personalization(self.view_mode)
-        active_accent = (active_p.get("accent_color", "#ff1744") or "#ff1744").split(';')[0].strip()
-        active_colors = self._get_button_gradient_colors(self.view_mode)
-        active_grad_on = bool(active_p.get("btn_gradient_effect", True))
+        if not hasattr(self, '_last_page_qss'):
+            self._last_page_qss = {}
+        if hasattr(self, 'container') and self.container and not getattr(self, '_base_container_qss_applied', False):
+            self._base_container_qss_applied = True
+            self.container.setStyleSheet(
+                "QWidget#CentralContainer { background-color: transparent; color: #ffffff; border-radius: 22px; border: none; }"
+            )
+
+        p_cfg = self.config.get_personalization(mode)
+        accent = (p_cfg.get("accent_color", "#ff1744") or "#ff1744").split(';')[0].strip()
+        colors = self._get_button_gradient_colors(mode)
+        grad_on = bool(p_cfg.get("btn_gradient_effect", True))
+        font_fam = p_cfg.get("font_family", "Sans Serif") or "Sans Serif"
 
         style_qss = get_main_style(
-            active_accent,
-            btn_gradient_effect=active_grad_on,
-            gradient_colors=active_colors,
-            font_family=getattr(self, 'font_family', 'Sans Serif')
+            accent,
+            btn_gradient_effect=grad_on,
+            gradient_colors=colors,
+            font_family=font_fam,
         )
-        if hasattr(self, 'container') and self.container and style_qss != getattr(self, '_last_container_qss', ''):
-            self._last_container_qss = style_qss
-            self.container.setStyleSheet(style_qss)
+        if style_qss != self._last_page_qss.get(mode, ''):
+            self._last_page_qss[mode] = style_qss
+            target_page.setStyleSheet(style_qss)
 
-        self._update_mode_buttons_styles()
+    def _apply_button_style(self, target_mode: Optional[str] = None, update_mode_buttons: bool = True) -> None:
+        self._last_dynamic_style_key = ()
+        modes_to_update = (target_mode,) if target_mode in ("normal", "compact", "expanded") else ("normal", "compact", "expanded")
+
+        if not hasattr(self, '_last_mode_btn_sig'):
+            self._last_mode_btn_sig = {}
+
+        is_playing_now = bool(getattr(self, 'is_playing', False))
+        for m in modes_to_update:
+            p_cfg = self.config.get_personalization(m)
+            m_accent = (p_cfg.get("accent_color", "#ff1744") or "#ff1744").split(';')[0].strip()
+            m_grad_on = bool(p_cfg.get("btn_gradient_effect", True))
+            m_colors = tuple(self._get_button_gradient_colors(m))
+            m_font = p_cfg.get("font_family", "Sans Serif") or "Sans Serif"
+            m_shape = p_cfg.get("cover_shape", "rounded")
+            sig = (m_accent, m_grad_on, m_colors, m_font, m_shape, is_playing_now)
+
+            if sig != self._last_mode_btn_sig.get(m):
+                self._last_mode_btn_sig[m] = sig
+                if m == "normal":
+                    self._apply_normal_mode_style(sync_status_buttons=False)
+                elif m == "compact":
+                    self._apply_compact_mode_style(sync_status_buttons=False)
+                else:
+                    self._apply_expanded_mode_style()
+
+            self._apply_page_stylesheet(m)
+
+        if update_mode_buttons:
+            self._update_mode_buttons_styles()
 
         if hasattr(self, 'mpris') and self.mpris:
             loop_st = getattr(self.mpris, 'loop_status', 'None')
@@ -2307,6 +2350,8 @@ class FloatingMusicPlayer(QWidget):
         if getattr(self, '_in_apply_mode', False):
             return
         self._in_apply_mode = True
+        prev_updates = self.updatesEnabled()
+        self.setUpdatesEnabled(False)
         try:
             self.set_window_flags()
 
@@ -2360,9 +2405,9 @@ class FloatingMusicPlayer(QWidget):
                             self.expanded_page.artwork_ekg_widget._video_player.play()
                 self.setMinimumSize(EXPANDED_MIN_WIDTH, EXPANDED_MIN_HEIGHT)
                 self.setMaximumSize(16777215, 16777215)
-                self.resize(EXPANDED_MIN_WIDTH, EXPANDED_MIN_HEIGHT)
-                QApplication.processEvents()
                 if not self.isMaximized():
+                    self.resize(EXPANDED_MIN_WIDTH, EXPANDED_MIN_HEIGHT)
+                    self.setUpdatesEnabled(prev_updates)
                     self.showMaximized()
             else:
                 self.setMinimumSize(0, 0)
@@ -2413,6 +2458,7 @@ class FloatingMusicPlayer(QWidget):
                 self.load_album_art(getattr(self, 'current_art_url', '') or '')
             self._sync_ui_activity_state()
         finally:
+            self.setUpdatesEnabled(prev_updates)
             self._in_apply_mode = False
 
     def _apply_floating_geometry(self) -> None:
@@ -2700,13 +2746,22 @@ class FloatingMusicPlayer(QWidget):
         target_mode = "normal" if mode in ("normal", "small", None) else mode
         self.config.set_personalization_dict(target_mode, new_cfg)
 
-        self.apply_mode_personalization(self.view_mode, save_theme_to_img=True)
+        # Invalidar cachés de estilo/arte para reflejar cambios guardados en todos los modos
+        self._last_mode_btn_sig = {}
+        self._last_page_qss = {}
+        self._last_container_bg_sig = None
+        self._applied_art_key_by_mode = {}
+        if hasattr(self, 'expanded_page') and self.expanded_page:
+            self.expanded_page._last_accent_sig = None
+            self.expanded_page._last_config_sig = None
+
+        self.apply_mode_personalization(self.view_mode, save_theme_to_img=True, force_all_modes=True)
         if hasattr(self, 'expanded_page') and self.expanded_page:
             self.expanded_page.update_config_settings(self.config.get_personalization("expanded"))
         self.config.save(force=True)
 
-    def apply_mode_personalization(self, mode: str, save_theme_to_img: bool = False) -> None:
-        """Aplica de forma instantánea y síncrona la personalización visual exclusiva del modo especificado."""
+    def apply_mode_personalization(self, mode: str, save_theme_to_img: bool = False, force_all_modes: bool = False) -> None:
+        """Aplica la personalización visual del modo destino evitando re-pulir ni reconstruir vistas inactivas."""
         target_mode = "normal" if mode in ("normal", "small", None) else mode
         p_cfg = self.config.get_personalization(target_mode)
 
@@ -2734,110 +2789,163 @@ class FloatingMusicPlayer(QWidget):
             if fam:
                 self.font_family = fam
 
-        if getattr(self, '_current_applied_font', None) != self.font_family:
-            from ui.font_manager import apply_font_family_to_tree
-            apply_font_family_to_tree(self, self.font_family)
-            if hasattr(self, 'container') and self.container:
-                apply_font_family_to_tree(self.container, self.font_family)
-            if hasattr(self, 'expanded_page') and self.expanded_page:
-                self.expanded_page.update_font_family(self.font_family)
-                apply_font_family_to_tree(self.expanded_page, self.font_family)
-            self._current_applied_font = self.font_family
+        if not hasattr(self, '_applied_mode_fonts'):
+            self._applied_mode_fonts = {}
+        font_modes = ("normal", "compact", "expanded") if force_all_modes else (target_mode,)
+        for fm in font_modes:
+            fm_cfg = self.config.get_personalization(fm)
+            fm_fam = fm_cfg.get("font_family", "Sans Serif") or "Sans Serif"
+            fm_path = fm_cfg.get("custom_font_path", "")
+            if fm_path:
+                from ui.font_manager import load_custom_font
+                loaded = load_custom_font(fm_path)
+                if loaded:
+                    fm_fam = loaded
+            if self._applied_mode_fonts.get(fm) != fm_fam:
+                from ui.font_manager import apply_font_family_to_tree
+                if fm == "normal" and hasattr(self, 'normal_page') and self.normal_page:
+                    apply_font_family_to_tree(self.normal_page, fm_fam)
+                elif fm == "compact" and hasattr(self, 'compact_page') and self.compact_page:
+                    apply_font_family_to_tree(self.compact_page, fm_fam)
+                elif fm == "expanded" and hasattr(self, 'expanded_page') and self.expanded_page:
+                    self.expanded_page.update_font_family(fm_fam)
+                self._applied_mode_fonts[fm] = fm_fam
 
         if hasattr(self, 'container') and self.container:
-            self.container.background_type = self.background_type
-            self.container.theme_mode = self.theme_mode
-            self.container.aspect_mode = p_cfg.get("bg_aspect_mode", "stretch")
-            self.container.accent_color = self.accent_color
-            self.container.interval_sec = p_cfg.get("bg_slideshow_interval_sec", 15)
-
+            aspect_mode = p_cfg.get("bg_aspect_mode", "stretch")
+            interval_sec = p_cfg.get("bg_slideshow_interval_sec", 15)
             raw_img = p_cfg.get("background_image", "")
             img_path = clean_art_path(raw_img)
             raw_folder = p_cfg.get("bg_folder", "")
             folder_path = clean_art_path(raw_folder)
+            slideshow_on = p_cfg.get("bg_slideshow_enabled", True)
+            grad_colors = self._get_button_gradient_colors(target_mode) if self.background_type != "image" else []
 
-            self.container.blockSignals(True)
-            if self.background_type == "image":
-                self.container.background_type = "image"
-                slideshow_on = p_cfg.get("bg_slideshow_enabled", True)
-                if is_video_file(img_path):
-                    self.container.is_wallpaper_video = True
-                    self.container.set_video_background(img_path)
-                    self.container.set_slideshow_enabled(False)
-                elif folder_path and os.path.exists(folder_path) and slideshow_on:
-                    self.container.set_folder_path(folder_path, active_image_path=img_path)
-                    self.container.set_slideshow_enabled(True)
-                elif img_path and os.path.exists(img_path):
-                    self.container.set_custom_image(img_path)
-                    self.container.set_slideshow_enabled(False)
-                elif folder_path and os.path.exists(folder_path):
-                    self.container.set_folder_path(folder_path, active_image_path=img_path)
-                    self.container.set_slideshow_enabled(False)
+            bg_sig = (
+                self.background_type,
+                self.theme_mode,
+                aspect_mode,
+                self.accent_color,
+                interval_sec,
+                img_path,
+                folder_path,
+                bool(slideshow_on),
+                tuple(grad_colors),
+            )
+            if force_all_modes or bg_sig != getattr(self, '_last_container_bg_sig', None):
+                self._last_container_bg_sig = bg_sig
+                self.container.background_type = self.background_type
+                self.container.theme_mode = self.theme_mode
+                self.container.aspect_mode = aspect_mode
+                self.container.accent_color = self.accent_color
+                self.container.interval_sec = interval_sec
+
+                self.container.blockSignals(True)
+                if self.background_type == "image":
+                    self.container.background_type = "image"
+                    if is_video_file(img_path):
+                        self.container.is_wallpaper_video = True
+                        self.container.set_video_background(img_path)
+                        self.container.set_slideshow_enabled(False)
+                    elif folder_path and os.path.exists(folder_path) and slideshow_on:
+                        self.container.set_folder_path(folder_path, active_image_path=img_path)
+                        self.container.set_slideshow_enabled(True)
+                    elif img_path and os.path.exists(img_path):
+                        self.container.set_custom_image(img_path)
+                        self.container.set_slideshow_enabled(False)
+                    elif folder_path and os.path.exists(folder_path):
+                        self.container.set_folder_path(folder_path, active_image_path=img_path)
+                        self.container.set_slideshow_enabled(False)
+                    else:
+                        self.container.stop_video()
                 else:
-                    self.container.stop_video()
-            else:
-                self.container.is_wallpaper_video = False
-                self.container.stop_video()
-                self.container.set_slideshow_enabled(False)
-                self.container.background_type = "gradient"
-                colors = self._get_button_gradient_colors(target_mode)
-                self.container.set_gradient_colors(colors, theme_mode=self.theme_mode)
-            self.container.blockSignals(False)
+                    self.container.is_wallpaper_video = False
+                    if getattr(self.container, 'is_video_active', False):
+                        self.container.stop_video()
+                    self.container.set_slideshow_enabled(False)
+                    self.container.background_type = "gradient"
+                    self.container.set_gradient_colors(grad_colors, theme_mode=self.theme_mode)
+                self.container.blockSignals(False)
 
-        # Configurar widgets de carátula de forma estrictamente independiente
-        # 1. Modo Pequeño (Normal) -> self.ekg_bg
-        p_norm = self.config.get_personalization("normal")
-        norm_inner = clean_art_path(p_norm.get("custom_inner_image", ""))
-        norm_art_mode = p_norm.get("inner_art_mode", "auto")
-        if hasattr(self, 'ekg_bg') and self.ekg_bg:
-            self.ekg_bg.set_art_mode(norm_art_mode)
-            self.ekg_bg.set_cover_shape(p_norm.get("cover_shape", "rounded"))
-            if norm_art_mode == "custom_always" and norm_inner and os.path.exists(norm_inner):
-                self.ekg_bg.set_custom_bg_image(norm_inner)
-            elif norm_art_mode == "auto":
-                self.ekg_bg.custom_bg_path = ""
-                self.ekg_bg.headphone_pixmap = None
-            if target_mode != "normal" and hasattr(self.ekg_bg, 'stop_video') and is_video_file(norm_inner):
+        # Configurar solo el widget de carátula del modo activo (o todos si se guardó desde Personalización)
+        if force_all_modes or target_mode == "normal":
+            p_norm = self.config.get_personalization("normal")
+            norm_inner = clean_art_path(p_norm.get("custom_inner_image", ""))
+            norm_art_mode = p_norm.get("inner_art_mode", "auto")
+            if hasattr(self, 'ekg_bg') and self.ekg_bg:
+                self.ekg_bg.set_art_mode(norm_art_mode)
+                self.ekg_bg.set_cover_shape(p_norm.get("cover_shape", "rounded"))
+                if norm_art_mode == "custom_always" and norm_inner and os.path.exists(norm_inner):
+                    if getattr(self.ekg_bg, 'custom_bg_path', '') != norm_inner or force_all_modes:
+                        self.ekg_bg.set_custom_bg_image(norm_inner)
+                elif norm_art_mode == "auto":
+                    self.ekg_bg.custom_bg_path = ""
+                    self.ekg_bg.headphone_pixmap = None
+        if target_mode != "normal" and hasattr(self, 'ekg_bg') and self.ekg_bg:
+            if getattr(self.ekg_bg, '_video_player', None) or getattr(self.ekg_bg, '_gif_movie', None):
                 self.ekg_bg.stop_video()
 
-        # 2. Modo Compacto -> self.compact_art_widget
-        p_comp = self.config.get_personalization("compact")
-        comp_inner = clean_art_path(p_comp.get("custom_inner_image", ""))
-        comp_art_mode = p_comp.get("inner_art_mode", "auto")
-        if hasattr(self, 'compact_art_widget') and self.compact_art_widget:
-            self.compact_art_widget.always_play = (comp_art_mode == "custom_always")
-            if comp_art_mode == "custom_always" and comp_inner and os.path.exists(comp_inner):
-                pix = get_cached_pixmap(comp_inner, 220, 220)
-                self.compact_art_widget.set_pixmap(pix, art_path=comp_inner)
-            if target_mode != "compact" and hasattr(self.compact_art_widget, 'stop_video'):
+        if force_all_modes or target_mode == "compact":
+            p_comp = self.config.get_personalization("compact")
+            comp_inner = clean_art_path(p_comp.get("custom_inner_image", ""))
+            comp_art_mode = p_comp.get("inner_art_mode", "auto")
+            if hasattr(self, 'compact_art_widget') and self.compact_art_widget:
+                self.compact_art_widget.always_play = (comp_art_mode == "custom_always")
+                if comp_art_mode == "custom_always" and comp_inner and os.path.exists(comp_inner):
+                    if getattr(self.compact_art_widget, '_current_art_path', '') != comp_inner or force_all_modes:
+                        pix = get_cached_pixmap(comp_inner, 220, 220)
+                        self.compact_art_widget.set_pixmap(pix, art_path=comp_inner)
+        if target_mode != "compact" and hasattr(self, 'compact_art_widget') and self.compact_art_widget:
+            if getattr(self.compact_art_widget, '_video_player', None) or getattr(self.compact_art_widget, '_gif_movie', None):
                 self.compact_art_widget.stop_video()
 
-        # 3. Modo Expandido -> self.expanded_page
-        p_exp = self.config.get_personalization("expanded")
-        exp_inner = clean_art_path(p_exp.get("custom_inner_image", ""))
-        exp_art_mode = p_exp.get("inner_art_mode", "auto")
-        if hasattr(self, 'expanded_page') and self.expanded_page:
-            self.expanded_page.update_config_settings(p_exp)
-            if hasattr(self.expanded_page, 'artwork_ekg_widget') and self.expanded_page.artwork_ekg_widget:
-                self.expanded_page.artwork_ekg_widget.always_play = (exp_art_mode == "custom_always")
-                if exp_art_mode == "custom_always" and exp_inner and os.path.exists(exp_inner):
-                    pix = get_cached_pixmap(exp_inner, 1200, 760)
-                    self.expanded_page.artwork_ekg_widget.set_album_art(pix, art_path=exp_inner)
-                if target_mode != "expanded" and hasattr(self.expanded_page.artwork_ekg_widget, 'stop_video'):
-                    self.expanded_page.artwork_ekg_widget.stop_video()
+        if force_all_modes or target_mode == "expanded":
+            p_exp = self.config.get_personalization("expanded")
+            exp_inner = clean_art_path(p_exp.get("custom_inner_image", ""))
+            exp_art_mode = p_exp.get("inner_art_mode", "auto")
+            if hasattr(self, 'expanded_page') and self.expanded_page:
+                self.expanded_page.update_config_settings(p_exp)
+                if hasattr(self.expanded_page, 'artwork_ekg_widget') and self.expanded_page.artwork_ekg_widget:
+                    self.expanded_page.artwork_ekg_widget.always_play = (exp_art_mode == "custom_always")
+                    if exp_art_mode == "custom_always" and exp_inner and os.path.exists(exp_inner):
+                        if getattr(self.expanded_page.artwork_ekg_widget, '_current_art_path', '') != exp_inner or force_all_modes:
+                            pix = get_cached_pixmap(exp_inner, 1200, 760)
+                            self.expanded_page.artwork_ekg_widget.set_album_art(pix, art_path=exp_inner)
+        if target_mode != "expanded" and hasattr(self, 'expanded_page') and self.expanded_page:
+            art_w = getattr(self.expanded_page, 'artwork_ekg_widget', None)
+            if art_w and (getattr(art_w, '_video_player', None) or getattr(art_w, '_gif_movie', None)):
+                art_w.stop_video()
 
         if hasattr(self, 'badge_label') and self.badge_label:
-            self.badge_label.setText(f"🎧 {self.brand_name.upper()}")
+            new_badge = f"🎧 {self.brand_name.upper()}"
+            if self.badge_label.text() != new_badge:
+                self.badge_label.setText(new_badge)
 
-        self._apply_button_style()
+        self._apply_button_style(
+            target_mode=None if force_all_modes else target_mode,
+            update_mode_buttons=force_all_modes,
+        )
 
         if save_theme_to_img:
             curr_bg = getattr(self.container, 'bg_path', '') or p_cfg.get("background_image", "")
             if curr_bg and p_cfg.get("background_type", "gradient") == "image":
                 self.config.set_theme_color_for_image(curr_bg, self.accent_color, mode=target_mode)
 
-        self._last_applied_art_key = None
-        self.load_album_art(getattr(self, 'current_art_url', '') or '')
+        if force_all_modes:
+            self._last_applied_art_key = None
+            self.load_album_art(getattr(self, 'current_art_url', '') or '')
+        else:
+            meta = getattr(self.mpris, 'current_metadata', {}) if hasattr(self, 'mpris') else {}
+            active_art, _ = resolve_now_playing_art(
+                meta,
+                p_cfg.get("custom_inner_image", ""),
+                p_cfg.get("inner_art_mode", "auto"),
+            )
+            desired_art_sig = (active_art, p_cfg.get("inner_art_mode", "auto"), p_cfg.get("cover_shape", "rounded"))
+            applied_map = getattr(self, '_applied_art_key_by_mode', {})
+            if applied_map.get(target_mode) != desired_art_sig:
+                self.load_album_art(getattr(self, 'current_art_url', '') or '')
+
         if hasattr(self, 'container') and self.container:
             self.container.update()
         self.update()
@@ -2878,7 +2986,10 @@ class FloatingMusicPlayer(QWidget):
         y aislamiento estricto al modo de vista activo.
         """
         is_hidden_or_min = (not self.isVisible()) or self.isMinimized()
-        is_inactive = not self.isActiveWindow()
+        active_app_win = QApplication.activeWindow()
+        active_popup = QApplication.activePopupWidget()
+        has_internal_popup = (active_popup is not None) or (active_app_win is not None and active_app_win is not self)
+        is_inactive = (not self.isActiveWindow()) and (not has_internal_popup)
         stays_top = bool(getattr(self, 'stays_on_top', False))
 
         suspended = bool(is_hidden_or_min or (is_inactive and not stays_top))
@@ -3740,7 +3851,16 @@ class FloatingMusicPlayer(QWidget):
 
     def _apply_resolved_album_art_for_mode(self, current_mode: str, active_art: str, p_active: dict) -> None:
         """Decodifica y aplica la carátula únicamente para el modo activo (los demás se sincronizan al cambiar de vista)."""
-        self._art_modes_dirty = {"normal", "compact", "expanded"} - {current_mode}
+        if not hasattr(self, '_applied_art_key_by_mode'):
+            self._applied_art_key_by_mode = {}
+        self._applied_art_key_by_mode[current_mode] = (
+            active_art,
+            p_active.get("inner_art_mode", "auto"),
+            p_active.get("cover_shape", "rounded"),
+        )
+        if not hasattr(self, '_art_modes_dirty'):
+            self._art_modes_dirty = set()
+        self._art_modes_dirty.discard(current_mode)
 
         def _load_pix(path: str, w: int, h: int) -> QPixmap:
             pix = get_cached_pixmap(path, w, h)

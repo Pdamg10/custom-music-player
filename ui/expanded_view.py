@@ -1466,6 +1466,61 @@ class CurrentQueueDialog(QDialog):
         self._build_ui()
         self._populate_list()
 
+        if self.audio_engine:
+            for sig_name, slot in (
+                ("shuffle_status_changed", self._on_engine_shuffle_changed),
+                ("metadata_changed", self._on_engine_metadata_changed),
+            ):
+                sig = getattr(self.audio_engine, sig_name, None)
+                if sig is not None:
+                    try:
+                        sig.connect(slot)
+                    except Exception:
+                        pass
+
+    def done(self, result: int) -> None:
+        if self.audio_engine:
+            for sig_name, slot in (
+                ("shuffle_status_changed", self._on_engine_shuffle_changed),
+                ("metadata_changed", self._on_engine_metadata_changed),
+            ):
+                sig = getattr(self.audio_engine, sig_name, None)
+                if sig is not None:
+                    try:
+                        sig.disconnect(slot)
+                    except Exception:
+                        pass
+        super().done(result)
+
+    def _is_shuffle_enabled(self) -> bool:
+        return bool(self.audio_engine and getattr(self.audio_engine, "is_shuffle", False))
+
+    def _get_ordered_indices(self) -> List[int]:
+        if (
+            self.audio_engine
+            and hasattr(self.audio_engine, "get_active_queue_indices")
+            and len(getattr(self.audio_engine, "playlist", []) or []) == len(self.playlist)
+        ):
+            ordered = self.audio_engine.get_active_queue_indices()
+            if ordered:
+                return ordered
+        return list(range(len(self.playlist)))
+
+    def _format_count_label(self, count: int, filtered: bool = False) -> str:
+        if self._is_shuffle_enabled():
+            return f"🔀 {count} resultados" if filtered else f"🔀 {count} en cola"
+        return f"{count} canciones"
+
+    def _on_engine_shuffle_changed(self, _enabled: bool) -> None:
+        self._on_queue_modified_internally()
+
+    def _on_engine_metadata_changed(self, _meta: dict) -> None:
+        if self.audio_engine:
+            new_idx = getattr(self.audio_engine, "current_index", self.current_index)
+            if new_idx != self.current_index:
+                self.current_index = new_idx
+                self._populate_list()
+
     def _build_ui(self) -> None:
         clean_accent = self.accent_color.split(";")[0].strip() or "#ff1744"
 
@@ -1600,6 +1655,7 @@ class CurrentQueueDialog(QDialog):
         self.list_widget = QListWidget(frame)
         self.delegate = QueueTrackDelegate(accent_color=self.accent_color, parent=self.list_widget)
         self.list_widget.setItemDelegate(self.delegate)
+        self.list_widget.setUniformItemSizes(True)
         self.list_widget.setSpacing(3)
         self.list_widget.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.list_widget.setVerticalScrollMode(QListWidget.ScrollMode.ScrollPerPixel)
@@ -1694,26 +1750,39 @@ class CurrentQueueDialog(QDialog):
             return ""
 
     def _populate_list(self) -> None:
-        self.list_widget.clear()
+        self.list_widget.setUpdatesEnabled(False)
         target_item = None
+        ordered_indices = self._get_ordered_indices()
+        is_shuffle = self._is_shuffle_enabled()
+        try:
+            self.list_widget.clear()
 
-        for idx, track in enumerate(self.playlist):
-            item = QListWidgetItem()
-            item.setData(Qt.ItemDataRole.UserRole, idx)
-            item.setData(Qt.ItemDataRole.DisplayRole, self._display_title(track))
-            item.setData(Qt.ItemDataRole.UserRole + 1, self._display_artist(track))
-            item.setData(Qt.ItemDataRole.UserRole + 2, self._display_duration(track))
-            art = track.get("art_url") or track.get("cover_path") or track.get("album_art") or ""
-            item.setData(Qt.ItemDataRole.UserRole + 3, art)
-            is_cur = (idx == self.current_index)
-            item.setData(Qt.ItemDataRole.UserRole + 4, is_cur)
-            item.setSizeHint(QSize(0, 50))
-            self.list_widget.addItem(item)
-            if is_cur:
-                target_item = item
-                item.setSelected(True)
+            for idx in ordered_indices:
+                if not (0 <= idx < len(self.playlist)):
+                    continue
+                track = self.playlist[idx]
+                item = QListWidgetItem()
+                item.setData(Qt.ItemDataRole.UserRole, idx)
+                item.setData(Qt.ItemDataRole.DisplayRole, self._display_title(track))
+                item.setData(Qt.ItemDataRole.UserRole + 1, self._display_artist(track))
+                item.setData(Qt.ItemDataRole.UserRole + 2, self._display_duration(track))
+                art = track.get("art_url") or track.get("cover_path") or track.get("album_art") or ""
+                item.setData(Qt.ItemDataRole.UserRole + 3, art)
+                is_cur = (idx == self.current_index)
+                item.setData(Qt.ItemDataRole.UserRole + 4, is_cur)
+                item.setSizeHint(QSize(0, 50))
+                self.list_widget.addItem(item)
+                if is_cur:
+                    target_item = item
+                    item.setSelected(True)
+        finally:
+            self.list_widget.setUpdatesEnabled(True)
 
-        if target_item:
+        self.lbl_count.setText(self._format_count_label(len(ordered_indices)))
+
+        if is_shuffle:
+            self.scroll_to_top()
+        elif target_item:
             self.list_widget.scrollToItem(target_item, QListWidget.ScrollHint.PositionAtCenter)
 
         if not self.playlist:
@@ -1723,11 +1792,14 @@ class CurrentQueueDialog(QDialog):
         else:
             self.lbl_empty.hide()
             self.list_widget.show()
+            if hasattr(self, "search_input") and self.search_input.text().strip():
+                self._on_search_text_changed(self.search_input.text())
 
     def _on_search_text_changed(self, text: str) -> None:
         query = (text or "").strip().lower()
         visible_count = 0
-        for i in range(self.list_widget.count()):
+        total_items = self.list_widget.count()
+        for i in range(total_items):
             item = self.list_widget.item(i)
             if not item:
                 continue
@@ -1744,7 +1816,7 @@ class CurrentQueueDialog(QDialog):
             if match:
                 visible_count += 1
 
-        self.lbl_count.setText(f"{visible_count} canciones" if query else f"{len(self.playlist)} canciones")
+        self.lbl_count.setText(self._format_count_label(visible_count if query else total_items, filtered=bool(query)))
         self.lbl_empty.setText("No se encontraron canciones" if query else "La lista en curso está vacía")
         self.lbl_empty.setVisible(visible_count == 0)
         self.list_widget.setVisible(visible_count > 0)
@@ -1755,13 +1827,16 @@ class CurrentQueueDialog(QDialog):
         idx = item.data(Qt.ItemDataRole.UserRole)
         if idx is not None and isinstance(idx, int):
             self.current_index = idx
-            for i in range(self.list_widget.count()):
-                it = self.list_widget.item(i)
-                if it:
-                    it_idx = it.data(Qt.ItemDataRole.UserRole)
-                    it.setData(Qt.ItemDataRole.UserRole + 4, (it_idx == idx))
-            self.list_widget.viewport().update()
             self.play_requested.emit(idx)
+            if self._is_shuffle_enabled():
+                self._populate_list()
+            else:
+                for i in range(self.list_widget.count()):
+                    it = self.list_widget.item(i)
+                    if it:
+                        it_idx = it.data(Qt.ItemDataRole.UserRole)
+                        it.setData(Qt.ItemDataRole.UserRole + 4, (it_idx == idx))
+                self.list_widget.viewport().update()
 
     def scroll_to_current(self) -> None:
         """Desplaza la lista hasta la canción que se está reproduciendo actualmente."""
@@ -2876,9 +2951,23 @@ class ExpandedPageView(QWidget):
 
     def set_accent_color(self, hex_color: str, btn_gradient_effect: bool = False, gradient_colors: list = None) -> None:
         clean_hex = hex_color.split(';')[0].strip() if hex_color else "#ff1744"
+        grad_list = list(gradient_colors) if gradient_colors else [clean_hex, "#0c0c10"]
+        accent_sig = (clean_hex, bool(btn_gradient_effect), tuple(grad_list))
+        if accent_sig == getattr(self, '_last_accent_sig', None):
+            return
+        self._last_accent_sig = accent_sig
         self.accent_color = clean_hex
         self.btn_gradient_effect = btn_gradient_effect
-        self.gradient_colors = gradient_colors or [clean_hex, "#0c0c10"]
+        self.gradient_colors = grad_list
+
+        prev_updates = self.updatesEnabled()
+        self.setUpdatesEnabled(False)
+        try:
+            self._apply_accent_color_internal(clean_hex, btn_gradient_effect)
+        finally:
+            self.setUpdatesEnabled(prev_updates)
+
+    def _apply_accent_color_internal(self, clean_hex: str, btn_gradient_effect: bool) -> None:
 
         qc = QColor(clean_hex)
         if not qc.isValid():
@@ -3301,9 +3390,13 @@ class ExpandedPageView(QWidget):
         dlg.exec()
 
     def _on_queue_dialog_play_requested(self, index: int) -> None:
-        self.play_track_requested.emit(index)
         if hasattr(self, "audio_engine") and hasattr(self.audio_engine, "play_index"):
-            self.audio_engine.play_index(index)
+            try:
+                self.audio_engine.play_index(index, keep_shuffle_order=True)
+            except TypeError:
+                self.audio_engine.play_index(index)
+        else:
+            self.play_track_requested.emit(index)
 
     def _refresh_playlists_sidebar_ui(self) -> None:
         while self.playlists_layout.count():
@@ -3874,35 +3967,8 @@ class ExpandedPageView(QWidget):
             # Cargar las tarjetas necesarias para satisfacer la vista y mantener el scroll
             self._load_more_grid_cards(target_count=target_loaded_count)
 
-            # Población optimizada de la lista Queue usando setUpdatesEnabled(False)
-            self.queue_list_widget.setUpdatesEnabled(False)
-            clean_accent = self.accent_color.split(';')[0].strip() if self.accent_color else "#ff1744"
-            for idx, track in enumerate(playlist):
-                sec = track.get("length_sec", 0)
-                mins = sec // 60
-                s_rem = sec % 60
-                dur_str = f"{mins}:{s_rem:02d}" if sec > 0 else "--:--"
-                is_curr = (idx == current_index)
-                prefix = "▶ " if is_curr else f"{idx + 1}. "
-                item_text = f"{prefix}{track.get('title', 'Sin título')}  —  {track.get('artist', 'Artista')} ({dur_str})"
-                
-                list_item = QListWidgetItem(item_text)
-                list_item.setData(Qt.ItemDataRole.UserRole, idx)
-                font = list_item.font()
-                if is_curr:
-                    font.setBold(True)
-                    list_item.setFont(font)
-                    list_item.setForeground(QColor("#ffffff"))
-                else:
-                    font.setBold(False)
-                    list_item.setFont(font)
-                    list_item.setForeground(QColor("#ffffff"))
-                self.queue_list_widget.addItem(list_item)
-
-            self.queue_list_widget.setUpdatesEnabled(True)
-
-            if 0 <= current_index < self.queue_list_widget.count():
-                self.queue_list_widget.setCurrentRow(current_index)
+            # Población optimizada de la lista Queue (respeta orden aleatorio si está activo)
+            self._rebuild_queue_list_widget(playlist, current_index)
             if hasattr(self, 'floating_lib_nav') and self.floating_lib_nav:
                 self.floating_lib_nav.show()
                 self.floating_lib_nav.reposition()
@@ -3914,6 +3980,53 @@ class ExpandedPageView(QWidget):
         if saved_scroll > 0 and vbar:
             QTimer.singleShot(0, lambda: vbar.setValue(saved_scroll))
             QTimer.singleShot(60, lambda: vbar.setValue(saved_scroll))
+
+    def _rebuild_queue_list_widget(self, playlist: List[Dict[str, Any]], current_index: int) -> None:
+        if not hasattr(self, 'queue_list_widget') or not self.queue_list_widget:
+            return
+        self.queue_list_widget.setUpdatesEnabled(False)
+        try:
+            self.queue_list_widget.clear()
+            self._last_highlighted_queue_row = -1
+            if not playlist:
+                return
+            if (
+                self.audio_engine
+                and hasattr(self.audio_engine, "get_active_queue_indices")
+                and len(getattr(self.audio_engine, "playlist", []) or []) == len(playlist)
+            ):
+                ordered_indices = self.audio_engine.get_active_queue_indices()
+            else:
+                ordered_indices = list(range(len(playlist)))
+
+            target_row = -1
+            for row_num, idx in enumerate(ordered_indices):
+                if not (0 <= idx < len(playlist)):
+                    continue
+                track = playlist[idx]
+                sec = track.get("length_sec", 0)
+                mins = sec // 60
+                s_rem = sec % 60
+                dur_str = f"{mins}:{s_rem:02d}" if sec > 0 else "--:--"
+                is_curr = (idx == current_index)
+                prefix = "▶ " if is_curr else f"{row_num + 1}. "
+                item_text = f"{prefix}{track.get('title', 'Sin título')}  —  {track.get('artist', 'Artista')} ({dur_str})"
+
+                list_item = QListWidgetItem(item_text)
+                list_item.setData(Qt.ItemDataRole.UserRole, idx)
+                font = list_item.font()
+                font.setBold(is_curr)
+                list_item.setFont(font)
+                list_item.setForeground(QColor("#ffffff"))
+                self.queue_list_widget.addItem(list_item)
+                if is_curr:
+                    target_row = row_num
+
+            if 0 <= target_row < self.queue_list_widget.count():
+                self.queue_list_widget.setCurrentRow(target_row)
+                self._last_highlighted_queue_row = target_row
+        finally:
+            self.queue_list_widget.setUpdatesEnabled(True)
 
     def set_cover_shape(self, shape: str) -> None:
         if hasattr(self, 'artwork_ekg_widget') and self.artwork_ekg_widget:
@@ -3982,20 +4095,34 @@ class ExpandedPageView(QWidget):
             self.artwork_ekg_widget.set_show_lyrics(self.expanded_show_lyrics)
 
     def update_font_family(self, font_family: str) -> None:
-        self.font_family = font_family or "Sans Serif"
+        clean_fam = (font_family or "Sans Serif").strip() or "Sans Serif"
+        if clean_fam == getattr(self, '_last_applied_font_family', None):
+            return
+        self._last_applied_font_family = clean_fam
+        self.font_family = clean_fam
         from ui.font_manager import apply_font_family_to_tree
         apply_font_family_to_tree(self, self.font_family)
         if hasattr(self, 'lyrics_display_widget') and self.lyrics_display_widget:
             if hasattr(self.lyrics_display_widget, 'set_font_family'):
                 self.lyrics_display_widget.set_font_family(self.font_family)
-        if hasattr(self, 'music_home_view') and self.music_home_view:
-            apply_font_family_to_tree(self.music_home_view, self.font_family)
-        if hasattr(self, 'playlists_page_view') and self.playlists_page_view:
-            apply_font_family_to_tree(self.playlists_page_view, self.font_family)
-        if hasattr(self, 'queue_list_widget') and self.queue_list_widget:
-            apply_font_family_to_tree(self.queue_list_widget, self.font_family)
 
     def update_config_settings(self, config_dict: dict) -> None:
+        cfg_sig = (
+            config_dict.get("inner_art_mode", "auto"),
+            config_dict.get("custom_inner_image", ""),
+            config_dict.get("cover_shape"),
+            config_dict.get("expanded_visualizer_style"),
+            config_dict.get("expanded_cover_fit"),
+            config_dict.get("expanded_scrim_opacity"),
+            config_dict.get("expanded_show_lyrics"),
+            config_dict.get("lyrics_view_style"),
+            config_dict.get("brand_name"),
+            config_dict.get("font_family"),
+        )
+        if cfg_sig == getattr(self, '_last_config_sig', None):
+            return
+        self._last_config_sig = cfg_sig
+
         old_inner_mode = getattr(self, 'inner_art_mode', 'auto')
         old_inner_img = getattr(self, 'custom_inner_image', '')
         self.inner_art_mode = config_dict.get("inner_art_mode", "auto")
@@ -4055,41 +4182,45 @@ class ExpandedPageView(QWidget):
         if hasattr(self, 'np_song_album') and self.np_song_album:
             self.np_song_album.setText(f"💽 {album}" if album else "")
 
-        # Destacar la canción activa en O(1) amortizado sin repintar cada fila de la cola
-        q_count = self.queue_list_widget.count()
-        prev_row = self._last_highlighted_queue_row
-        if 0 <= prev_row < q_count:
-            prev_item = self.queue_list_widget.item(prev_row)
-            if prev_item is not None:
-                prev_font = prev_item.font()
-                if prev_font.bold():
-                    prev_font.setBold(False)
-                    prev_item.setFont(prev_font)
-                prev_item.setSelected(False)
+        # En modo aleatorio reconstruir la cola activa (canción actual arriba + próximas)
+        if getattr(self, 'is_shuffle_active', False) and getattr(self, 'playlist', None):
+            self._rebuild_queue_list_widget(self.playlist, current_index)
+        else:
+            # Destacar la canción activa en O(1) amortizado sin repintar cada fila de la cola
+            q_count = self.queue_list_widget.count()
+            prev_row = self._last_highlighted_queue_row
+            if 0 <= prev_row < q_count:
+                prev_item = self.queue_list_widget.item(prev_row)
+                if prev_item is not None:
+                    prev_font = prev_item.font()
+                    if prev_font.bold():
+                        prev_font.setBold(False)
+                        prev_item.setFont(prev_font)
+                    prev_item.setSelected(False)
 
-        target_row = -1
-        if 0 <= current_index < q_count:
-            cand = self.queue_list_widget.item(current_index)
-            if cand is not None and cand.data(Qt.ItemDataRole.UserRole) == current_index:
-                target_row = current_index
-        if target_row < 0:
-            for i in range(q_count):
-                item = self.queue_list_widget.item(i)
-                if item is not None and item.data(Qt.ItemDataRole.UserRole) == current_index:
-                    target_row = i
-                    break
+            target_row = -1
+            if 0 <= current_index < q_count:
+                cand = self.queue_list_widget.item(current_index)
+                if cand is not None and cand.data(Qt.ItemDataRole.UserRole) == current_index:
+                    target_row = current_index
+            if target_row < 0:
+                for i in range(q_count):
+                    item = self.queue_list_widget.item(i)
+                    if item is not None and item.data(Qt.ItemDataRole.UserRole) == current_index:
+                        target_row = i
+                        break
 
-        if target_row >= 0:
-            item = self.queue_list_widget.item(target_row)
-            if item is not None:
-                self.queue_list_widget.setCurrentRow(target_row)
-                item.setSelected(True)
-                font = item.font()
-                if not font.bold():
-                    font.setBold(True)
-                    item.setFont(font)
-                item.setForeground(QColor("#ffffff"))
-        self._last_highlighted_queue_row = target_row
+            if target_row >= 0:
+                item = self.queue_list_widget.item(target_row)
+                if item is not None:
+                    self.queue_list_widget.setCurrentRow(target_row)
+                    item.setSelected(True)
+                    font = item.font()
+                    if not font.bold():
+                        font.setBold(True)
+                        item.setFont(font)
+                    item.setForeground(QColor("#ffffff"))
+            self._last_highlighted_queue_row = target_row
 
         # Diferir la búsqueda de letras para no frenar cambios rápidos (y solo lanzar si Expandido está visible)
         self._pending_lyrics_meta = metadata
@@ -4306,6 +4437,8 @@ class ExpandedPageView(QWidget):
 
     def update_shuffle_status(self, enabled: bool) -> None:
         self.is_shuffle_active = bool(enabled)
+        if getattr(self, 'playlist', None):
+            self._rebuild_queue_list_widget(self.playlist, getattr(self, 'current_index', -1))
         clean_hex = self.accent_color.split(';')[0].strip() if self.accent_color else "#ff1744"
         if not hasattr(self, 'np_btn_shuffle') or not self.np_btn_shuffle:
             return

@@ -45,23 +45,16 @@ class AddLinkDialog(QDialog):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(12, 12, 12, 12)
 
-        # Contenedor Principal Glassmorphism
+        # Contenedor Principal Glassmorphism (sin QGraphicsDropShadowEffect para evitar rasterización software pesada)
         self.container = QFrame(self)
         self.container.setObjectName("LinkDialogContainer")
         self.container.setStyleSheet(f"""
             QFrame#LinkDialogContainer {{
                 background-color: #0f111a;
                 border-radius: 20px;
-                border: 1.5px solid rgba(255, 255, 255, 0.14);
+                border: 1.5px solid rgba(255, 255, 255, 0.22);
             }}
         """)
-
-        # Sombra exterior
-        shadow = QGraphicsDropShadowEffect(self)
-        shadow.setBlurRadius(30)
-        shadow.setColor(QColor(0, 0, 0, 180))
-        shadow.setOffset(0, 8)
-        self.container.setGraphicsEffect(shadow)
 
         c_layout = QVBoxLayout(self.container)
         c_layout.setContentsMargins(24, 20, 24, 20)

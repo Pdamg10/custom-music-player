@@ -336,6 +336,23 @@ class AudioEngine(QObject):
         if len(self.shuffled_indices) != count or (count > 0 and set(self.shuffled_indices) != set(range(count))):
             self._rebuild_shuffle_indices()
 
+    def get_active_queue_indices(self) -> List[int]:
+        """Retorna el orden real de la lista en curso.
+        - Aleatorio ON: canción actual primero (índice 0 visual) + todas las que siguen en orden aleatorio.
+        - Aleatorio OFF: lista normal completa (0..N-1).
+        """
+        count = len(self.playlist)
+        if count <= 0:
+            return []
+        if self.is_shuffle and count > 1:
+            self._ensure_shuffle_indices()
+            try:
+                curr_pos = self.shuffled_indices.index(self.current_index)
+            except ValueError:
+                curr_pos = 0
+            return list(self.shuffled_indices[curr_pos:])
+        return list(range(count))
+
     def _enrich_track_async(self, index: int, file_path: str) -> None:
         """Lee metadatos/carátula faltantes en segundo plano sin bloquear el cambio inmediato de canción."""
         def _worker() -> None:
@@ -572,13 +589,16 @@ class AudioEngine(QObject):
         self._load_track(prev_index, auto_play=True)
 
     @pyqtSlot(int)
-    def play_index(self, index: int) -> None:
+    def play_index(self, index: int, keep_shuffle_order: bool = False) -> None:
         if 0 <= index < len(self.playlist):
             self.current_index = index
             if self.is_shuffle and len(self.playlist) > 1:
-                remaining = [i for i in range(len(self.playlist)) if i != index]
-                random.shuffle(remaining)
-                self.shuffled_indices = [index] + remaining
+                if keep_shuffle_order:
+                    self._ensure_shuffle_indices()
+                else:
+                    remaining = [i for i in range(len(self.playlist)) if i != index]
+                    random.shuffle(remaining)
+                    self.shuffled_indices = [index] + remaining
             if callable(self.remote_output_interceptor) and self.remote_output_interceptor("play_index", {"index": index}):
                 self.config.set("current_index", index)
                 self.current_metadata = dict(self.playlist[index])
@@ -628,15 +648,33 @@ class AudioEngine(QObject):
             if (0 <= self.current_index < len(self.playlist))
             else len(self.playlist)
         )
+        was_shuffle = self.is_shuffle and len(self.shuffled_indices) == len(self.playlist)
         self.playlist.insert(insert_pos, track_meta)
-        self._rebuild_shuffle_indices()
+        if was_shuffle:
+            # Desplazar índices >= insert_pos y colocar la pista justo después de la actual en la cola aleatoria
+            shifted = [i + 1 if i >= insert_pos else i for i in self.shuffled_indices]
+            try:
+                cur_shuf_pos = shifted.index(self.current_index)
+                shifted.insert(cur_shuf_pos + 1, insert_pos)
+            except ValueError:
+                shifted.insert(0, insert_pos)
+            self.shuffled_indices = shifted
+        else:
+            self._rebuild_shuffle_indices()
         self.playlist_updated.emit(self.playlist)
 
     def remove_track_at(self, index: int) -> None:
         """Remueve una canción de la cola activa en memoria."""
         if not isinstance(self.playlist, list) or index < 0 or index >= len(self.playlist):
             return
+        was_shuffle = self.is_shuffle and len(self.shuffled_indices) == len(self.playlist)
         self.playlist.pop(index)
+        if was_shuffle:
+            self.shuffled_indices = [
+                (i - 1 if i > index else i)
+                for i in self.shuffled_indices
+                if i != index
+            ]
         if index < self.current_index:
             self.current_index -= 1
         elif index == self.current_index:
@@ -646,7 +684,8 @@ class AudioEngine(QObject):
             else:
                 self.current_index = -1
                 self.stop()
-        self._rebuild_shuffle_indices()
+        if not was_shuffle:
+            self._rebuild_shuffle_indices()
         self.playlist_updated.emit(self.playlist)
 
     @pyqtSlot(int)

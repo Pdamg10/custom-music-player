@@ -1,7 +1,7 @@
 import os
 from copy import deepcopy
 from typing import List, Optional, Dict, Any
-from PyQt6.QtCore import Qt, pyqtSignal, QRectF, QStandardPaths
+from PyQt6.QtCore import Qt, pyqtSignal, QRectF, QStandardPaths, QTimer
 from PyQt6.QtGui import QColor, QLinearGradient, QPainter, QBrush, QPen, QFont
 from PyQt6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel, QPushButton,
@@ -233,13 +233,16 @@ class PersonalizationDialog(QDialog):
         clean_accent = (self.solid_accent.split(';')[0].strip() if hasattr(self, 'solid_accent') and self.solid_accent else "#ff1744") or "#ff1744"
         clean_font = getattr(self, 'font_family', 'Sans Serif') or 'Sans Serif'
 
-        self.setStyleSheet(self._build_dialog_stylesheet(clean_font))
+        init_qss = self._build_dialog_stylesheet(clean_font)
+        self._last_dialog_qss = init_qss
+        self.setStyleSheet(init_qss)
 
         main_layout = QVBoxLayout(self)
         main_layout.setContentsMargins(10, 10, 10, 10)
 
         self.frame_card = QFrame(self)
         self.frame_card.setObjectName("PersonalizationMainCard")
+        self._last_highlight_accent = clean_accent
         self.frame_card.setStyleSheet(f"""
             QFrame#PersonalizationMainCard {{
                 background-color: rgba(13, 17, 29, 0.96);
@@ -833,8 +836,17 @@ class PersonalizationDialog(QDialog):
         font_select_row = QHBoxLayout()
         font_select_row.setSpacing(10)
 
-        from ui.font_manager import discover_available_fonts
-        self.available_font_families, self.font_path_map = discover_available_fonts()
+        from ui.font_manager import discover_available_fonts, is_font_discovery_cached
+        if is_font_discovery_cached():
+            self.available_font_families, self.font_path_map = discover_available_fonts()
+            need_deferred_font_scan = False
+        else:
+            initial_fams = ["Sans Serif"]
+            if self.font_family and self.font_family not in initial_fams:
+                initial_fams.insert(0, self.font_family)
+            self.available_font_families = initial_fams
+            self.font_path_map = {}
+            need_deferred_font_scan = True
 
         self.combo_font = QComboBox(self.sec_font_box)
         self.combo_font.setFixedHeight(34)
@@ -851,6 +863,8 @@ class PersonalizationDialog(QDialog):
             self.combo_font.setCurrentIndex(0)
 
         self.combo_font.currentTextChanged.connect(self._on_font_family_changed)
+        if need_deferred_font_scan:
+            QTimer.singleShot(20, self._populate_discovered_fonts)
         font_select_row.addWidget(self.combo_font, stretch=1)
 
         btn_browse_font = QPushButton("📁 Cargar (.ttf / .otf / .zip)...", self.sec_font_box)
@@ -971,8 +985,31 @@ class PersonalizationDialog(QDialog):
         self._on_btn_source_changed()
         self._refresh_button_swatches_ui()
         self._update_section_highlights()
-        self._apply_dialog_font(self.font_family)
+        self._last_applied_dialog_font = clean_font
+        if clean_font != "Sans Serif":
+            from ui.font_manager import apply_font_family_to_tree
+            apply_font_family_to_tree(self, clean_font)
+        self._update_font_preview(clean_font)
         self._update_mode_tab_styles()
+
+    def _populate_discovered_fonts(self) -> None:
+        if not hasattr(self, 'combo_font') or self.combo_font is None:
+            return
+        from ui.font_manager import discover_available_fonts
+        self.available_font_families, self.font_path_map = discover_available_fonts()
+        current_text = self.combo_font.currentText() or self.font_family or "Sans Serif"
+        self.combo_font.blockSignals(True)
+        try:
+            existing = {self.combo_font.itemText(i) for i in range(self.combo_font.count())}
+            for fam in self.available_font_families:
+                if fam not in existing:
+                    self.combo_font.addItem(fam)
+                    existing.add(fam)
+            idx = self.combo_font.findText(current_text)
+            if idx >= 0:
+                self.combo_font.setCurrentIndex(idx)
+        finally:
+            self.combo_font.blockSignals(False)
 
     def _is_button_gradient_enabled(self) -> bool:
         if hasattr(self, 'chk_btn_gradient') and self.chk_btn_gradient is not None:
@@ -1563,13 +1600,13 @@ class PersonalizationDialog(QDialog):
                         continue
                     fp = os.path.join(folder_clean, f)
                     if os.path.isfile(fp):
-                        pix = get_cached_pixmap(fp, 0, 0)
+                        pix = get_cached_pixmap(fp, 160, 160)
                         if pix and not pix.isNull():
                             target_path = fp
                             break
 
         if target_path and os.path.exists(target_path):
-            pix = get_cached_pixmap(target_path, 0, 0)
+            pix = get_cached_pixmap(target_path, 160, 160)
             if pix and not pix.isNull():
                 colors = extract_dominant_gradient_colors(pix, max_colors=4)
                 if colors and len(colors) >= 2:
@@ -1674,7 +1711,14 @@ class PersonalizationDialog(QDialog):
     def _apply_dialog_font(self, font_name: str) -> None:
         clean_font = (font_name or "Sans Serif").strip() or "Sans Serif"
         self.font_family = clean_font
-        self.setStyleSheet(self._build_dialog_stylesheet(clean_font))
+        if clean_font == getattr(self, '_last_applied_dialog_font', None):
+            self._update_font_preview(clean_font)
+            return
+        self._last_applied_dialog_font = clean_font
+        new_qss = self._build_dialog_stylesheet(clean_font)
+        if new_qss != getattr(self, '_last_dialog_qss', ''):
+            self._last_dialog_qss = new_qss
+            self.setStyleSheet(new_qss)
         from ui.font_manager import apply_font_family_to_tree
         apply_font_family_to_tree(self, clean_font)
         self._update_font_preview(clean_font)

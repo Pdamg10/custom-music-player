@@ -296,11 +296,21 @@ class RemoteConnectServer(QObject):
 
     def regenerate_pin(self) -> str:
         self.pin = self._generate_pin()
+        self._cached_qr_payload = ""
+        self._cached_qr_png = None
         self.pin_changed.emit(self.pin)
         return self.pin
 
-    def get_lan_ip(self) -> str:
-        return get_local_lan_ip()
+    def get_lan_ip(self, force_refresh: bool = False) -> str:
+        now = time.monotonic()
+        cached_ip = getattr(self, "_cached_lan_ip", "")
+        cached_ts = getattr(self, "_cached_lan_ip_ts", 0.0)
+        if not force_refresh and cached_ip and (now - cached_ts) < 15.0:
+            return cached_ip
+        ip = get_local_lan_ip()
+        self._cached_lan_ip = ip
+        self._cached_lan_ip_ts = now
+        return ip
 
     def get_qr_payload(self) -> str:
         host = self.get_lan_ip()
@@ -318,6 +328,9 @@ class RemoteConnectServer(QObject):
     def generate_qr_png_bytes(self) -> Optional[bytes]:
         if not HAS_QRCODE:
             return None
+        payload = self.get_qr_payload()
+        if payload == getattr(self, "_cached_qr_payload", "") and getattr(self, "_cached_qr_png", None):
+            return self._cached_qr_png
         try:
             qr = qrcode.QRCode(
                 version=None,
@@ -325,12 +338,15 @@ class RemoteConnectServer(QObject):
                 box_size=8,
                 border=2,
             )
-            qr.add_data(self.get_qr_payload())
+            qr.add_data(payload)
             qr.make(fit=True)
             img = qr.make_image(fill_color="#111118", back_color="#ffffff")
             buf = io.BytesIO()
             img.save(buf, format="PNG")
-            return buf.getvalue()
+            png_bytes = buf.getvalue()
+            self._cached_qr_payload = payload
+            self._cached_qr_png = png_bytes
+            return png_bytes
         except Exception as e:
             print(f"[RemoteServer] Error generando QR: {e}")
             return None
@@ -492,6 +508,10 @@ class RemoteConnectServer(QObject):
         self._loop = loop
         try:
             loop.run_until_complete(self._async_start())
+            try:
+                self.generate_qr_png_bytes()
+            except Exception:
+                pass
             loop.run_forever()
         except Exception as e:
             print(f"[RemoteServer] Error en servidor remoto: {e}")
@@ -1443,18 +1463,31 @@ class RemoteConnectServer(QObject):
         devices = self.get_paired_devices()
         dev_info = devices.get(token, {"device_name": "Teléfono", "device_id": "unknown"})
 
-        ws = web.WebSocketResponse(heartbeat=25.0)
+        # Generous heartbeat/timeout so locked mobile screens under brief Wi-Fi power-save stay connected
+        ws = web.WebSocketResponse(heartbeat=45.0, receive_timeout=105.0)
         await ws.prepare(request)
 
+        device_id = dev_info.get("device_id", "unknown")
         client_meta = {
-            "device_id": dev_info.get("device_id", "unknown"),
+            "device_id": device_id,
             "device_name": dev_info.get("device_name", "Teléfono"),
             "remote_ip": request.remote or "",
             "token": token,
             "connected_at": int(time.time()),
         }
+
+        stale_sockets = []
         with self._ws_lock:
+            if device_id and device_id != "unknown":
+                for existing_ws, existing_meta in list(self._ws_clients.items()):
+                    if existing_meta.get("device_id") == device_id and existing_ws is not ws:
+                        stale_sockets.append(existing_ws)
             self._ws_clients[ws] = client_meta
+        for old_ws in stale_sockets:
+            try:
+                await old_ws.close()
+            except Exception:
+                pass
         self._emit_clients_changed()
 
         try:
@@ -1474,7 +1507,15 @@ class RemoteConnectServer(QObject):
         finally:
             with self._ws_lock:
                 removed = self._ws_clients.pop(ws, None)
-            if removed and removed.get("device_id") == self.active_output_device:
+                has_other_live = bool(
+                    removed
+                    and removed.get("device_id")
+                    and any(
+                        m.get("device_id") == removed.get("device_id")
+                        for m in self._ws_clients.values()
+                    )
+                )
+            if removed and not has_other_live and removed.get("device_id") == self.active_output_device:
                 self.active_output_device = "pc"
                 self.active_output_changed.emit("pc")
             self._emit_clients_changed()

@@ -102,26 +102,26 @@ def _show_menu(player: QWidget, button: QPushButton) -> None:
         action = menu.addAction(text)
         action.setCheckable(True)
         action.setChecked(current == mode)
-        action.triggered.connect(lambda checked=False, value=mode: _set_mode(player, value))
+        action.triggered.connect(lambda checked=False, value=mode: QTimer.singleShot(0, lambda v=value: _set_mode(player, v)))
 
     if current in ("normal", "compact"):
         menu.addSeparator()
         playlist_action = menu.addAction(get_tinted_icon("playlist", "#ffffff", 16), "Canciones")
         playlist_action.setToolTip("Ver y buscar canciones")
-        playlist_action.triggered.connect(lambda: _show_small_playlist(player))
+        playlist_action.triggered.connect(lambda: QTimer.singleShot(0, lambda: _show_small_playlist(player)))
 
     menu.addSeparator()
     link_action = menu.addAction(get_tinted_icon("add_playlist", "#ffffff", 16), "Agregar Link (YouTube / Spotify)")
     link_action.setToolTip("Transmitir online o descargar música")
-    link_action.triggered.connect(lambda: getattr(player, "open_add_link_dialog", lambda: None)())
+    link_action.triggered.connect(lambda: QTimer.singleShot(0, lambda: getattr(player, "open_add_link_dialog", lambda: None)()))
 
     remote_action = menu.addAction("📱  Conectar Teléfono")
     remote_action.setToolTip("Conectar con reproductor.tlfno (QR, PIN y Wi-Fi)")
-    remote_action.triggered.connect(lambda: getattr(player, "open_remote_connect_dialog", lambda: None)())
+    remote_action.triggered.connect(lambda: QTimer.singleShot(0, lambda: getattr(player, "open_remote_connect_dialog", lambda: None)()))
 
     menu.addSeparator()
     action = menu.addAction("⚙  Personalización")
-    action.triggered.connect(lambda: _open_personalization(player))
+    action.triggered.connect(lambda: QTimer.singleShot(0, lambda: _open_personalization(player)))
     menu.exec(button.mapToGlobal(button.rect().bottomLeft()))
 
 
@@ -167,11 +167,19 @@ def _install_playlist_page(player: QWidget) -> None:
     if getattr(player, "small_playlist_page", None) is not None:
         return
 
-    page = SmallPlaylistPage(player.stacked)
+    page = SmallPlaylistPage(player.stacked, audio_engine=getattr(player, "mpris", None))
     player.small_playlist_page = page
     player.stacked.addWidget(page)
 
-    page.play_requested.connect(player.mpris.play_index)
+    def _play_from_small_playlist(idx: int) -> None:
+        mpris = getattr(player, "mpris", None)
+        if mpris and hasattr(mpris, "play_index"):
+            try:
+                mpris.play_index(idx, keep_shuffle_order=True)
+            except TypeError:
+                mpris.play_index(idx)
+
+    page.play_requested.connect(_play_from_small_playlist)
     page.close_requested.connect(lambda: _close_small_playlist(player))
 
     if hasattr(player.mpris, "playlist_updated"):
@@ -180,6 +188,8 @@ def _install_playlist_page(player: QWidget) -> None:
         player.mpris.metadata_changed.connect(
             lambda meta: page.set_current_index(getattr(player.mpris, "current_index", -1))
         )
+    if hasattr(player.mpris, "shuffle_status_changed"):
+        player.mpris.shuffle_status_changed.connect(page.on_shuffle_changed)
 
     page.set_playlist(
         getattr(player.mpris, "playlist", []),

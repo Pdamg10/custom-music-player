@@ -10,6 +10,17 @@ from config_manager import get_platform_base_dir
 _logger = logging.getLogger("custom_music_player.font_manager")
 
 _LOADED_FONTS: Dict[str, str] = {}  # {path_or_zip: family_name}
+_DISCOVERED_FONTS_CACHE: Optional[Tuple[List[str], Dict[str, str]]] = None
+
+
+def invalidate_font_discovery_cache() -> None:
+    """Invalida la caché de descubrimiento de fuentes tras instalar/cargar una fuente nueva."""
+    global _DISCOVERED_FONTS_CACHE
+    _DISCOVERED_FONTS_CACHE = None
+
+
+def is_font_discovery_cached() -> bool:
+    return _DISCOVERED_FONTS_CACHE is not None
 
 
 def get_fonts_storage_dir() -> str:
@@ -44,11 +55,12 @@ def load_custom_font(file_path: str) -> Optional[str]:
                     _logger.warning("No se encontraron fuentes .ttf o .otf en el archivo zip: %s", clean_path)
                     return None
                 
-                # Extraer la primera fuente encontrada
+                # Extraer la primera fuente encontrada (evitar reescritura si ya existe en caché)
                 extracted_name = font_entries[0]
                 target_font_path = os.path.join(fonts_dir, os.path.basename(extracted_name))
-                with z.open(extracted_name) as source, open(target_font_path, "wb") as dest:
-                    dest.write(source.read())
+                if not (os.path.exists(target_font_path) and os.path.getsize(target_font_path) > 0):
+                    with z.open(extracted_name) as source, open(target_font_path, "wb") as dest:
+                        dest.write(source.read())
         except Exception as e:
             _logger.error("Error al procesar zip de fuentes '%s': %s", clean_path, e)
             return None
@@ -65,6 +77,7 @@ def load_custom_font(file_path: str) -> Optional[str]:
             family_name = families[0]
             _LOADED_FONTS[clean_path] = family_name
             _LOADED_FONTS[target_font_path] = family_name
+            invalidate_font_discovery_cache()
             _logger.info("Fuente registrada con éxito: '%s' desde '%s'", family_name, file_path)
             return family_name
     except Exception as exc:
@@ -73,11 +86,16 @@ def load_custom_font(file_path: str) -> Optional[str]:
     return None
 
 
-def discover_available_fonts() -> Tuple[List[str], Dict[str, str]]:
+def discover_available_fonts(force_refresh: bool = False) -> Tuple[List[str], Dict[str, str]]:
     """
     Descubre fuentes del sistema y escanea directorios conocidos de fuentes personalizadas.
-    Retorna una tupla con (lista de nombres de familias para combo, mapa {family: path}).
+    Cachea el resultado en memoria para que abrir Personalización sea instantáneo.
     """
+    global _DISCOVERED_FONTS_CACHE
+    if not force_refresh and _DISCOVERED_FONTS_CACHE is not None:
+        cached_list, cached_map = _DISCOVERED_FONTS_CACHE
+        return list(cached_list), dict(cached_map)
+
     discovered_map: Dict[str, str] = {}  # {family_name: source_path}
 
     # 1. Escanear carpetas de fuentes personalizadas del usuario
@@ -134,6 +152,7 @@ def discover_available_fonts() -> Tuple[List[str], Dict[str, str]]:
         if sys_fam in system_families and sys_fam not in available_list:
             available_list.append(sys_fam)
 
+    _DISCOVERED_FONTS_CACHE = (list(available_list), dict(discovered_map))
     return available_list, discovered_map
 
 

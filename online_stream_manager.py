@@ -6,12 +6,24 @@ from typing import Optional, Dict, Any, Callable
 
 from PyQt6.QtCore import QThread, pyqtSignal
 
-try:
-    import yt_dlp
-    HAS_YTDL = True
-except ImportError:
-    yt_dlp = None
-    HAS_YTDL = False
+yt_dlp = None
+HAS_YTDL: Optional[bool] = None
+
+
+def _get_yt_dlp():
+    """Carga yt_dlp de forma diferida para no bloquear el hilo de UI al abrir diálogos."""
+    global yt_dlp, HAS_YTDL
+    if HAS_YTDL is None:
+        try:
+            import yt_dlp as _yt_dlp_mod
+            yt_dlp = _yt_dlp_mod
+            HAS_YTDL = True
+        except ImportError:
+            yt_dlp = None
+            HAS_YTDL = False
+    if not HAS_YTDL or yt_dlp is None:
+        raise RuntimeError("La librería 'yt-dlp' no está instalada. Ejecute: pip install yt-dlp")
+    return yt_dlp
 
 
 def is_supported_media_url(url: str) -> bool:
@@ -153,8 +165,7 @@ def extract_online_stream_info(url: str, progress_callback: Optional[Callable[[s
     Extrae la URL de streaming directo y los metadatos para reproducción online instantánea.
     Soporta enlaces de YouTube, Spotify, SoundCloud y búsquedas directas.
     """
-    if not HAS_YTDL:
-        raise RuntimeError("La librería 'yt-dlp' no está instalada. Ejecute: pip install yt-dlp")
+    yt_mod = _get_yt_dlp()
 
     url = url.strip()
     provider = detect_url_provider(url)
@@ -192,7 +203,7 @@ def extract_online_stream_info(url: str, progress_callback: Optional[Callable[[s
         },
     }
 
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+    with yt_mod.YoutubeDL(ydl_opts) as ydl:
         info = ydl.extract_info(target_query, download=False)
         if "entries" in info and info["entries"]:
             entry = info["entries"][0]
@@ -238,8 +249,7 @@ def download_media_offline(
     Descarga el audio o video de un enlace de YouTube o Spotify y lo guarda en disco local
     con etiquetas incrustadas y carátula del álbum.
     """
-    if not HAS_YTDL:
-        raise RuntimeError("La librería 'yt-dlp' no está instalada. Ejecute: pip install yt-dlp")
+    yt_mod = _get_yt_dlp()
 
     os.makedirs(output_dir, exist_ok=True)
     provider = detect_url_provider(url)
@@ -333,7 +343,7 @@ def download_media_offline(
             "writethumbnail": True,
         }
 
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+    with yt_mod.YoutubeDL(ydl_opts) as ydl:
         info = ydl.extract_info(target_query, download=True)
         if "entries" in info and info["entries"]:
             entry = info["entries"][0]

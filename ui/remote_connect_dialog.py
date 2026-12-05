@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any, List, Optional
 
-from PyQt6.QtCore import Qt
+from PyQt6.QtCore import Qt, QTimer
 from PyQt6.QtGui import QPixmap
 from PyQt6.QtWidgets import (
     QDialog,
@@ -191,16 +191,61 @@ class RemoteConnectDialog(QDialog):
 
         if self.remote_server:
             self.remote_server.clients_changed.connect(self._update_clients_ui)
-            self.remote_server.pin_changed.connect(lambda _p: self._refresh_all())
-            self.remote_server.status_changed.connect(lambda _ok, _msg: self._refresh_all())
+            self.remote_server.pin_changed.connect(self._on_pin_changed)
+            self.remote_server.status_changed.connect(self._on_status_changed)
             if hasattr(self.remote_server, "active_output_changed"):
-                self.remote_server.active_output_changed.connect(
-                    lambda _out: self._update_clients_ui(self.remote_server.get_connected_clients())
+                self.remote_server.active_output_changed.connect(self._on_active_output_changed)
+
+        self._refresh_all(defer_qr_if_uncached=True)
+
+    def _on_pin_changed(self, _pin: str) -> None:
+        self._refresh_all(defer_qr_if_uncached=False)
+
+    def _on_status_changed(self, _ok: bool, _msg: str) -> None:
+        self._refresh_all(defer_qr_if_uncached=False)
+
+    def _on_active_output_changed(self, _out: str) -> None:
+        if self.remote_server:
+            self._update_clients_ui(self.remote_server.get_connected_clients())
+
+    def done(self, result: int) -> None:
+        if self.remote_server:
+            for sig_name, slot in (
+                ("clients_changed", self._update_clients_ui),
+                ("pin_changed", self._on_pin_changed),
+                ("status_changed", self._on_status_changed),
+                ("active_output_changed", self._on_active_output_changed),
+            ):
+                sig = getattr(self.remote_server, sig_name, None)
+                if sig is not None:
+                    try:
+                        sig.disconnect(slot)
+                    except Exception:
+                        pass
+        super().done(result)
+
+    def _apply_qr_bytes(self, png_bytes: Optional[bytes]) -> None:
+        if png_bytes:
+            pix = QPixmap()
+            pix.loadFromData(png_bytes, "PNG")
+            self.qr_label.setPixmap(
+                pix.scaled(
+                    178,
+                    178,
+                    Qt.AspectRatioMode.KeepAspectRatio,
+                    Qt.TransformationMode.SmoothTransformation,
                 )
+            )
+        else:
+            self.qr_label.setText("Instala 'qrcode'\npara ver QR")
 
-        self._refresh_all()
+    def _render_qr_deferred(self) -> None:
+        if not self.remote_server:
+            return
+        png_bytes = self.remote_server.generate_qr_png_bytes()
+        self._apply_qr_bytes(png_bytes)
 
-    def _refresh_all(self) -> None:
+    def _refresh_all(self, defer_qr_if_uncached: bool = False) -> None:
         if not self.remote_server:
             self.lbl_status.setText("🔴 Servidor remoto no inicializado")
             return
@@ -218,20 +263,13 @@ class RemoteConnectDialog(QDialog):
         self.lbl_addr.setText(f"IP: {ip}   •   Puerto: {port}")
         self.lbl_pin.setText(self.remote_server.pin)
 
-        png_bytes = self.remote_server.generate_qr_png_bytes()
-        if png_bytes:
-            pix = QPixmap()
-            pix.loadFromData(png_bytes, "PNG")
-            self.qr_label.setPixmap(
-                pix.scaled(
-                    178,
-                    178,
-                    Qt.AspectRatioMode.KeepAspectRatio,
-                    Qt.TransformationMode.SmoothTransformation,
-                )
-            )
+        cached_qr = getattr(self.remote_server, "_cached_qr_png", None)
+        if defer_qr_if_uncached and not cached_qr:
+            self.qr_label.setText("Generando QR...")
+            QTimer.singleShot(15, self._render_qr_deferred)
         else:
-            self.qr_label.setText("Instala 'qrcode'\npara ver QR")
+            png_bytes = self.remote_server.generate_qr_png_bytes()
+            self._apply_qr_bytes(png_bytes)
 
         self._update_clients_ui(self.remote_server.get_connected_clients())
 

@@ -110,8 +110,9 @@ class SmallPlaylistPage(QWidget):
     play_requested = pyqtSignal(int)
     close_requested = pyqtSignal()
 
-    def __init__(self, parent: QWidget | None = None) -> None:
+    def __init__(self, parent: QWidget | None = None, audio_engine: Any = None) -> None:
         super().__init__(parent)
+        self.audio_engine = audio_engine
         self.playlist: List[Dict[str, Any]] = []
         self.current_index = -1
         self._dirty: bool = False
@@ -224,8 +225,31 @@ class SmallPlaylistPage(QWidget):
 
     def set_current_index(self, index: int) -> None:
         self.current_index = index
-        if self.isVisible() and not self._dirty:
+        if self._is_shuffle_enabled():
+            self._dirty = True
+            if self.isVisible():
+                self._rebuild_items()
+        elif self.isVisible() and not self._dirty:
             self._mark_current()
+
+    def on_shuffle_changed(self, _enabled: bool = False) -> None:
+        self._dirty = True
+        if self.isVisible():
+            self._rebuild_items()
+
+    def _is_shuffle_enabled(self) -> bool:
+        return bool(self.audio_engine and getattr(self.audio_engine, "is_shuffle", False))
+
+    def _get_ordered_indices(self) -> List[int]:
+        if (
+            self.audio_engine
+            and hasattr(self.audio_engine, "get_active_queue_indices")
+            and len(getattr(self.audio_engine, "playlist", []) or []) == len(self.playlist)
+        ):
+            ordered = self.audio_engine.get_active_queue_indices()
+            if ordered:
+                return ordered
+        return list(range(len(self.playlist)))
 
     def _display_title(self, track: Dict[str, Any]) -> str:
         file_path = track.get("file_path", "")
@@ -256,9 +280,14 @@ class SmallPlaylistPage(QWidget):
 
         self._rebuilding = True
         self.list_widget.setUpdatesEnabled(False)
+        ordered_indices = self._get_ordered_indices()
+        is_shuffle = self._is_shuffle_enabled()
         try:
             self.list_widget.clear()
-            for index, track in enumerate(self.playlist):
+            for index in ordered_indices:
+                if not (0 <= index < len(self.playlist)):
+                    continue
+                track = self.playlist[index]
                 item = QListWidgetItem()
                 item.setData(Qt.ItemDataRole.UserRole, index)
                 item.setData(Qt.ItemDataRole.DisplayRole, self._display_title(track))
@@ -269,15 +298,17 @@ class SmallPlaylistPage(QWidget):
                 item.setSizeHint(QSize(0, 46))
                 self.list_widget.addItem(item)
 
-            self.count_label.setText(str(len(self.playlist)))
-            self.empty_label.setVisible(not bool(self.playlist))
-            self.list_widget.setVisible(bool(self.playlist))
+            self.count_label.setText(f"🔀 {len(ordered_indices)}" if is_shuffle else str(len(ordered_indices)))
+            self.empty_label.setVisible(not bool(ordered_indices))
+            self.list_widget.setVisible(bool(ordered_indices))
             self._dirty = False
             self._mark_current()
             self._filter_items(self.search.text())
         finally:
             self.list_widget.setUpdatesEnabled(True)
             self._rebuilding = False
+        if is_shuffle:
+            self.scroll_to_top()
 
     def _mark_current(self) -> None:
         for row in range(self.list_widget.count()):
