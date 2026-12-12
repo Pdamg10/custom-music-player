@@ -72,18 +72,23 @@ class MarqueeLabel(QWidget):
         self.update()
 
     def set_color(self, color_str: str, shadow_color_str: str = ""):
+        from ui.icon_manager import parse_color
         clean = color_str.split(';')[0].strip() if color_str else "#ffffff"
         if "color:" in clean:
             clean = clean.split("color:")[1].strip()
-        c = QColor(clean)
-        if not c.isValid():
-            c = QColor("#ffffff")
+        c = parse_color(clean)
         self._color_str = c.name()
+        self._text_qcolor = c
         if shadow_color_str:
-            sc = QColor(shadow_color_str)
+            sc = parse_color(shadow_color_str)
             self._shadow_color = sc if sc.isValid() else None
         else:
             self._shadow_color = None
+        if self._shadow_color and self._shadow_color.isValid():
+            self._resolved_shadow_qcolor = self._shadow_color
+        else:
+            lum = (0.2126 * c.red() + 0.7152 * c.green() + 0.0722 * c.blue()) / 255.0
+            self._resolved_shadow_qcolor = QColor(255, 255, 255, 200) if lum < 0.45 else QColor(0, 0, 0, 220)
         self.update()
 
     def text(self) -> str:
@@ -92,6 +97,8 @@ class MarqueeLabel(QWidget):
     def _update_text_width(self):
         metrics = QFontMetrics(self.font())
         self._text_width = metrics.horizontalAdvance(self._text)
+        self._font_ascent = metrics.ascent()
+        self._font_descent = metrics.descent()
         if self._text_width <= self.width() or self.width() <= 0:
             self._offset = 0
         self._sync_timer_state()
@@ -123,19 +130,28 @@ class MarqueeLabel(QWidget):
         painter.setFont(self.font())
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
 
-        metrics = QFontMetrics(self.font())
-        y = (self.height() + metrics.ascent() - metrics.descent()) // 2
+        if not hasattr(self, "_font_ascent"):
+            metrics = QFontMetrics(self.font())
+            self._font_ascent = metrics.ascent()
+            self._font_descent = metrics.descent()
+        y = (self.height() + self._font_ascent - self._font_descent) // 2
 
-        clean = self._color_str.split(';')[0].strip() if self._color_str else "#ffffff"
-        c = QColor(clean)
-        if not c.isValid():
-            c = QColor("#ffffff")
+        c = getattr(self, "_text_qcolor", None)
+        if c is None or not c.isValid():
+            clean = self._color_str.split(';')[0].strip() if self._color_str else "#ffffff"
+            c = QColor(clean)
+            if not c.isValid():
+                c = QColor("#ffffff")
+            self._text_qcolor = c
 
-        if hasattr(self, '_shadow_color') and self._shadow_color and self._shadow_color.isValid():
-            shadow_color = self._shadow_color
-        else:
-            lum = (0.2126 * c.red() + 0.7152 * c.green() + 0.0722 * c.blue()) / 255.0
-            shadow_color = QColor(255, 255, 255, 200) if lum < 0.45 else QColor(0, 0, 0, 220)
+        shadow_color = getattr(self, "_resolved_shadow_qcolor", None)
+        if shadow_color is None or not shadow_color.isValid():
+            if hasattr(self, '_shadow_color') and self._shadow_color and self._shadow_color.isValid():
+                shadow_color = self._shadow_color
+            else:
+                lum = (0.2126 * c.red() + 0.7152 * c.green() + 0.0722 * c.blue()) / 255.0
+                shadow_color = QColor(255, 255, 255, 200) if lum < 0.45 else QColor(0, 0, 0, 220)
+            self._resolved_shadow_qcolor = shadow_color
 
         if self._text_width <= self.width():
             # Texto centrado estático con sombra proyectada de alto contraste

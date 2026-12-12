@@ -8,7 +8,8 @@ os.environ["LIBVDPAU_DRIVER"] = "none"
 os.environ["QT_FFMPEG_DECODING_HW_DEVICE_TYPES"] = ""
 os.environ["QT_FFMPEG_ENCODING_HW_DEVICE_TYPES"] = ""
 os.environ["QT_LOGGING_RULES"] = "qt.gui.icc*=false;qt.gui.image*=false;qt.multimedia*=false;*.debug=false"
-os.environ.setdefault("QT_QPA_PLATFORM", "xcb")
+if sys.platform.startswith("linux"):
+    os.environ.setdefault("QT_QPA_PLATFORM", "xcb")
 
 # Silenciar advertencias de bajo nivel de FFmpeg (demuxers de FLAC/MP3 con metadatos de carátula no estándar)
 try:
@@ -56,7 +57,7 @@ def main():
     app.setOrganizationName("CustomTools")
 
     # Configurar icono de la aplicación (PC / Desktop)
-    base_dir = os.path.dirname(os.path.abspath(__file__))
+    base_dir = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
     icon_png = os.path.join(base_dir, "assets", "icon.png")
     app_icon = None
     if os.path.exists(icon_png):
@@ -97,6 +98,13 @@ def main():
 
     # Limpieza al cerrar la aplicación
     def _cleanup():
+        try:
+            exp = getattr(player_widget, "expanded_page", None)
+            lyrics_w = getattr(exp, "lyrics_display_widget", None) if exp is not None else None
+            if lyrics_w is not None and hasattr(lyrics_w, "cleanup"):
+                lyrics_w.cleanup()
+        except Exception:
+            pass
         if remote_server and hasattr(remote_server, "shutdown"):
             try:
                 remote_server.shutdown()
@@ -125,10 +133,14 @@ def main():
         saved_x = config.get(f"{prefix}_pos_x") if user_moved else None
         saved_y = config.get(f"{prefix}_pos_y") if user_moved else None
 
-        screen_geometry = app.primaryScreen().availableGeometry()
-        h = COMPACT_HEIGHT if mode == "compact" else NORMAL_HEIGHT
-        default_x = screen_geometry.x() + 40
-        default_y = screen_geometry.y() + screen_geometry.height() - h - 40
+        screen = app.primaryScreen()
+        if screen is not None:
+            screen_geometry = screen.availableGeometry()
+            h = COMPACT_HEIGHT if mode == "compact" else NORMAL_HEIGHT
+            default_x = screen_geometry.x() + 40
+            default_y = screen_geometry.y() + screen_geometry.height() - h - 40
+        else:
+            default_x, default_y = 40, 40
 
         if saved_x is not None and saved_y is not None and not (saved_x == 0 and saved_y == 0):
             player_widget.move(saved_x, saved_y)

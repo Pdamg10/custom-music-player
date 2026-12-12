@@ -150,7 +150,7 @@ def extract_dominant_gradient_colors(pixmap: Optional[QPixmap], max_colors: int 
 
     _prune_cache_if_needed(_GRADIENT_CACHE)
     _GRADIENT_CACHE[cache_key] = hex_list
-    return hex_list
+    return list(hex_list)
 
 def get_contrasting_text_color(hex_color: str) -> str:
     """Retorna '#000000' (Negro) o '#ffffff' (Blanco) según la luminancia percibida del color de fondo."""

@@ -122,7 +122,10 @@ def _show_menu(player: QWidget, button: QPushButton) -> None:
     menu.addSeparator()
     action = menu.addAction("⚙  Personalización")
     action.triggered.connect(lambda: QTimer.singleShot(0, lambda: _open_personalization(player)))
-    menu.exec(button.mapToGlobal(button.rect().bottomLeft()))
+    try:
+        menu.exec(button.mapToGlobal(button.rect().bottomLeft()))
+    finally:
+        menu.deleteLater()
 
 
 def _create_button(

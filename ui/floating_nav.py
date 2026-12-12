@@ -80,12 +80,17 @@ class FloatingListNavWidget(QFrame):
         self.btn_current.clicked.connect(self._on_current_clicked)
         layout.addWidget(self.btn_current)
 
-        # Sombra suave de alta definición
-        shadow = QGraphicsDropShadowEffect(self)
-        shadow.setBlurRadius(18)
-        shadow.setColor(QColor(0, 0, 0, 180))
-        shadow.setOffset(0, 4)
-        self.setGraphicsEffect(shadow)
+        # Sombra suave solo si el perfil de hardware lo permite
+        try:
+            from performance_profile import get_performance_profile
+            if not get_performance_profile().is_low_resource:
+                shadow = QGraphicsDropShadowEffect(self)
+                shadow.setBlurRadius(18)
+                shadow.setColor(QColor(0, 0, 0, 180))
+                shadow.setOffset(0, 4)
+                self.setGraphicsEffect(shadow)
+        except Exception:
+            pass
 
     def _apply_style(self) -> None:
         clean_accent = self.accent_color.split(";")[0].strip() or "#ff1744"
@@ -111,6 +116,8 @@ class FloatingListNavWidget(QFrame):
         """)
 
     def update_accent_color(self, accent_color: str) -> None:
+        if accent_color == self.accent_color:
+            return
         self.accent_color = accent_color
         self._apply_style()
 
@@ -143,7 +150,6 @@ class FloatingListNavWidget(QFrame):
         if obj == self.parentWidget() and event.type() in (
             QEvent.Type.Resize,
             QEvent.Type.Show,
-            QEvent.Type.Move,
         ):
             self.reposition()
         return super().eventFilter(obj, event)

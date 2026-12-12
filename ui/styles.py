@@ -161,7 +161,11 @@ def get_main_style(accent_hex: str = "#ff1744", btn_gradient_effect: bool = Fals
         print(f"[Styles] Error generando iconos de tiradores: {e}")
         heart_icon_path, circle_icon_path = HEART_ICON_PATH, CIRCLE_ICON_PATH
 
-    accent_qcol = QColor(accent_hex)
+    accent_hex = clean_accent_hex
+    accent_qcol = QColor(clean_accent_hex)
+    if not accent_qcol.isValid():
+        accent_qcol = QColor("#ff1744")
+        accent_hex = "#ff1744"
     h, s, v, a = accent_qcol.getHsv()
     hover_qcol = QColor.fromHsv(h if h >= 0 else 0, max(0, s - 30), min(255, v + 30))
     hover_hex = hover_qcol.name()

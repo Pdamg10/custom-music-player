@@ -1,4 +1,5 @@
 import os
+import threading
 import time
 import logging
 import urllib.parse
@@ -37,14 +38,26 @@ class LyricsTranslator:
     """Motor de traducción de letras con soporte Online (Google Translate / DeepL) y Offline (Argos Translate)."""
 
     _instance: Optional["LyricsTranslator"] = None
+    _singleton_lock = threading.Lock()
 
     def __new__(cls) -> "LyricsTranslator":
-        if cls._instance is None:
-            cls._instance = super().__new__(cls)
-            from config_manager import get_platform_base_dir
-            cls._instance._models_dir = get_platform_base_dir("data", "models")
-            os.makedirs(cls._instance._models_dir, exist_ok=True)
-        return cls._instance
+        with cls._singleton_lock:
+            if cls._instance is None:
+                cls._instance = super().__new__(cls)
+                cls._instance._http_session = requests.Session()
+            return cls._instance
+
+    @staticmethod
+    def _sleep_cancellable(seconds: float, is_cancelled: Optional[Callable[[], bool]] = None) -> bool:
+        """Duerme en intervalos cortos; retorna True si se canceló durante la espera."""
+        elapsed = 0.0
+        while elapsed < seconds:
+            if is_cancelled and is_cancelled():
+                return True
+            step = min(0.2, seconds - elapsed)
+            time.sleep(step)
+            elapsed += step
+        return bool(is_cancelled and is_cancelled())
 
     def get_cached_translation(self, track_id: str, target_lang: str) -> Optional[List[LyricLine]]:
         """Recupera la traducción serializada desde SQLite si ya fue traducida previamente."""
@@ -231,25 +244,22 @@ class LyricsTranslator:
 
         max_retries = 3
         backoffs = [1.5, 3.0, 6.0]
+        last_exc: Optional[Exception] = None
 
         for attempt in range(max_retries + 1):
             if is_cancelled and is_cancelled():
                 return text
 
             try:
-                resp = requests.post(url, data=data, headers=headers, timeout=10)
+                resp = self._http_session.post(url, data=data, headers=headers, timeout=10)
                 if resp.status_code == 429:
                     if attempt < max_retries:
                         sleep_time = backoffs[attempt]
                         _logger.warning("Rate limit 429 en Google Translate. Reintentando en %ss (intento %d/%d)...", sleep_time, attempt + 1, max_retries)
                         if progress_callback:
                             progress_callback(0, 0, f"Reintentando traducción ({attempt + 1}/{max_retries})...")
-                        elapsed = 0.0
-                        while elapsed < sleep_time:
-                            if is_cancelled and is_cancelled():
-                                return text
-                            time.sleep(0.2)
-                            elapsed += 0.2
+                        if self._sleep_cancellable(sleep_time, is_cancelled):
+                            return text
                         continue
                     else:
                         _logger.error("Rate limit 429 en Google Translate persistente tras %d reintentos.", max_retries)
@@ -268,11 +278,14 @@ class LyricsTranslator:
                         return first.strip()
                 return text
             except Exception as e:
+                last_exc = e
                 # Fallback secundario a GET si POST diera algún problema
                 if attempt >= max_retries or (is_cancelled and is_cancelled()):
+                    if is_cancelled and is_cancelled():
+                        return text
                     try:
                         get_url = f"{url}&q={urllib.parse.quote(text)}"
-                        get_resp = requests.get(get_url, headers=headers, timeout=8)
+                        get_resp = self._http_session.get(get_url, headers=headers, timeout=8)
                         if get_resp.status_code == 200:
                             g_data = get_resp.json()
                             if isinstance(g_data, list) and len(g_data) > 0:
@@ -281,11 +294,12 @@ class LyricsTranslator:
                                     return str(g_first[0]).strip()
                                 elif isinstance(g_first, str):
                                     return g_first.strip()
-                    except Exception:
-                        pass
+                    except Exception as get_exc:
+                        last_exc = get_exc
+                    raise RuntimeError(f"Error en traducción online individual: {last_exc}") from last_exc
+                if self._sleep_cancellable(1.0, is_cancelled):
                     return text
-                time.sleep(1.0)
-        return text
+        raise RuntimeError(f"Error en traducción online individual: {last_exc}")
 
     def _translate_online_chunk_post(
         self,
@@ -320,17 +334,13 @@ class LyricsTranslator:
             if is_cancelled and is_cancelled():
                 return []
             try:
-                resp = requests.post(url, data=data, headers=headers, timeout=12)
+                resp = self._http_session.post(url, data=data, headers=headers, timeout=12)
                 if resp.status_code == 429:
                     if attempt < max_retries:
                         sleep_time = backoffs[attempt]
                         _logger.warning("Rate limit 429 en batch POST. Esperando %ss...", sleep_time)
-                        elapsed = 0.0
-                        while elapsed < sleep_time:
-                            if is_cancelled and is_cancelled():
-                                return []
-                            time.sleep(0.2)
-                            elapsed += 0.2
+                        if self._sleep_cancellable(sleep_time, is_cancelled):
+                            return []
                         continue
                     else:
                         resp.raise_for_status()
@@ -372,20 +382,30 @@ class LyricsTranslator:
             except Exception as exc:
                 if attempt < max_retries and not (is_cancelled and is_cancelled()):
                     _logger.debug("Reintentando chunk POST tras error: %s", exc)
-                    time.sleep(1.0)
+                    if self._sleep_cancellable(1.0, is_cancelled):
+                        return []
                     continue
                 _logger.warning("Fallo en batch POST para chunk (%s). Activando fallback individual...", exc)
                 break
 
-        # Fallback individual seguro para este bloque con detección automática individual
+        # Fallback individual seguro; aborta rápido si la red está caída para permitir Letras.com / Argos offline
         result = list(chunk)
+        consecutive_failures = 0
+        succeeded = 0
         for orig_idx, orig_text in non_empty:
             if is_cancelled and is_cancelled():
                 return []
             try:
                 result[orig_idx] = self._translate_single_online(orig_text, target_lang, is_cancelled=is_cancelled)
-            except Exception:
+                consecutive_failures = 0
+                succeeded += 1
+            except Exception as exc:
                 result[orig_idx] = orig_text
+                consecutive_failures += 1
+                if consecutive_failures >= 3 and succeeded == 0:
+                    raise RuntimeError(f"Servicio de traducción online inaccesible: {exc}") from exc
+        if succeeded == 0:
+            raise RuntimeError("No se pudo traducir ninguna línea del bloque online.")
         return result
 
     def _translate_online_batch_safe(
@@ -465,8 +485,11 @@ class LyricsTranslator:
 
             available_packages = argostranslate.package.get_available_packages()
 
-            # Intentar encontrar paquete desde inglés al destino o directamente
+            # Priorizar paquete desde inglés al idioma destino (evita descargar un paquete incompatible)
             pkg_to_install = next(
+                (pkg for pkg in available_packages if pkg.from_code == "en" and pkg.to_code == target_lang),
+                None,
+            ) or next(
                 (pkg for pkg in available_packages if pkg.to_code == target_lang),
                 None,
             )
@@ -501,14 +524,21 @@ class LyricsTranslator:
         if is_cancelled and is_cancelled():
             return []
 
-        # Encontrar traducción disponible
-        from_lang = next((lang for lang in installed_languages if lang.code == "en"), installed_languages[0] if installed_languages else None)
+        # Encontrar traducción disponible (preferir inglés -> destino, o cualquier origen con ruta directa)
         to_lang = next((lang for lang in installed_languages if lang.code == target_lang), None)
-
-        if not from_lang or not to_lang:
+        if not to_lang:
             raise RuntimeError(f"No se pudo inicializar la traducción local para '{target_lang}'.")
 
-        translation = from_lang.get_translation(to_lang)
+        en_lang = next((lang for lang in installed_languages if lang.code == "en"), None)
+        translation = en_lang.get_translation(to_lang) if en_lang else None
+        if not translation:
+            for cand in installed_languages:
+                if cand.code == target_lang:
+                    continue
+                t_cand = cand.get_translation(to_lang)
+                if t_cand:
+                    translation = t_cand
+                    break
         if not translation:
             raise RuntimeError(f"No hay ruta de traducción local directa hacia '{target_lang}'.")
 

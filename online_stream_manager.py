@@ -1,6 +1,8 @@
+import html as html_mod
 import os
 import re
 import json
+import time
 import urllib.request
 from typing import Optional, Dict, Any, Callable
 
@@ -108,15 +110,15 @@ def fetch_spotify_metadata(url: str) -> Optional[Dict[str, Any]]:
                 dur_m = re.search(r'<meta property="music:duration" content="([^"]+)"', html)
 
                 if title_m:
-                    title = title_m.group(1).strip()
+                    title = html_mod.unescape(title_m.group(1)).strip()
                 if artist_m:
-                    artist = artist_m.group(1).strip()
+                    artist = html_mod.unescape(artist_m.group(1)).strip()
                 elif desc_m:
-                    parts = [p.strip() for p in desc_m.group(1).split("·")]
+                    parts = [html_mod.unescape(p).strip() for p in desc_m.group(1).split("·")]
                     if parts:
                         artist = parts[0]
                 if art_m:
-                    art_url = art_m.group(1).strip()
+                    art_url = html_mod.unescape(art_m.group(1)).strip()
                 if dur_m and dur_m.group(1).isdigit():
                     duration = int(dur_m.group(1))
         except Exception:
@@ -134,8 +136,8 @@ def fetch_spotify_metadata(url: str) -> Optional[Dict[str, Any]]:
                     data = json.loads(resp.read().decode("utf-8"))
                     if not title:
                         raw_t = data.get("title", "")
-                        if "by " in raw_t:
-                            parts = raw_t.split("by ")
+                        if " by " in raw_t:
+                            parts = raw_t.rsplit(" by ", 1)
                             title = parts[0].strip()
                             if not artist:
                                 artist = parts[1].strip()
@@ -343,26 +345,58 @@ def download_media_offline(
             "writethumbnail": True,
         }
 
+    download_start_ts = time.time() - 1.0
+    postprocessed_files = []
+
+    def _pp_hook(d: dict) -> None:
+        if d.get("status") == "finished":
+            fp = d.get("info_dict", {}).get("filepath")
+            if fp and os.path.exists(fp):
+                postprocessed_files.append(fp)
+
+    ydl_opts["postprocessor_hooks"] = [_pp_hook]
+
     with yt_mod.YoutubeDL(ydl_opts) as ydl:
         info = ydl.extract_info(target_query, download=True)
-        if "entries" in info and info["entries"]:
-            entry = info["entries"][0]
+        if not info:
+            raise RuntimeError("No se recibió información de descarga desde yt-dlp.")
+        if "entries" in info:
+            entries = [e for e in (info.get("entries") or []) if e]
+            if not entries:
+                raise RuntimeError("No se encontraron resultados descargables.")
+            entry = entries[0]
         else:
             entry = info
 
         title = entry.get("title", "Descarga")
         target_ext = ".mp4" if format_type == "video" else ".mp3"
         expected_path = os.path.join(output_dir, f"{title}{target_ext}")
-        
+
         final_path = ""
-        if os.path.exists(expected_path):
+        req_downloads = entry.get("requested_downloads") or []
+        if req_downloads and isinstance(req_downloads[0], dict):
+            cand_fp = req_downloads[0].get("filepath") or ""
+            if cand_fp and os.path.exists(cand_fp):
+                final_path = cand_fp
+        if not final_path and postprocessed_files:
+            final_path = postprocessed_files[-1]
+        if not final_path and os.path.exists(expected_path):
             final_path = expected_path
-        else:
-            candidates = [os.path.join(output_dir, f) for f in os.listdir(output_dir) if f.endswith(target_ext)]
+        if not final_path:
+            # Solo considerar archivos modificados después de iniciar esta descarga
+            candidates = []
+            for f in os.listdir(output_dir):
+                if f.endswith(target_ext):
+                    full_p = os.path.join(output_dir, f)
+                    try:
+                        if os.path.getmtime(full_p) >= download_start_ts:
+                            candidates.append(full_p)
+                    except OSError:
+                        pass
             if candidates:
                 final_path = max(candidates, key=os.path.getmtime)
-            elif downloaded_files:
-                final_path = downloaded_files[0]
+            elif downloaded_files and os.path.exists(downloaded_files[-1]):
+                final_path = downloaded_files[-1]
 
         if not final_path or not os.path.exists(final_path):
             raise RuntimeError("No se pudo localizar el archivo descargado.")

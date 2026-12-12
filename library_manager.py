@@ -64,7 +64,6 @@ def extract_cover_art(file_path: str, track_id: str) -> str:
         return ""
 
     try:
-        ext = os.path.splitext(file_path)[1].lower()
         image_data = None
 
         if ext == ".mp3":
@@ -100,13 +99,19 @@ def extract_cover_art(file_path: str, track_id: str) -> str:
                 pass
 
         if image_data:
-            # Escritura directa en binario sin pasar por re-codificación lenta en PIL (300x más rápido)
+            # Escritura atómica en binario (evita lecturas truncadas entre hilos concurrentes)
+            tmp_path = f"{cache_path}.{os.getpid()}.{hash(file_path) & 0xFFFF:04x}.tmp"
             try:
-                with open(cache_path, "wb") as f:
+                with open(tmp_path, "wb") as f:
                     f.write(image_data)
+                os.replace(tmp_path, cache_path)
                 return f"file://{cache_path}"
             except Exception:
-                pass
+                try:
+                    if os.path.exists(tmp_path):
+                        os.remove(tmp_path)
+                except OSError:
+                    pass
     except Exception as e:
         print(f"[LibraryManager] Error extrayendo carátula de {file_path}: {e}")
 
@@ -348,7 +353,7 @@ class LibraryScannerThread(QThread):
         enriched_tracks: List[Optional[Dict[str, Any]]] = [None] * total
         max_workers = min(8, max(2, (os.cpu_count() or 4)))
 
-        from concurrent.futures import ThreadPoolExecutor
+        from concurrent.futures import ThreadPoolExecutor, as_completed
 
         def _worker(idx: int, path: str):
             if self.isInterruptionRequested():
@@ -356,11 +361,13 @@ class LibraryScannerThread(QThread):
             meta = read_track_metadata(path)
             return idx, meta
 
-        with ThreadPoolExecutor(max_workers=max_workers) as executor:
+        executor = ThreadPoolExecutor(max_workers=max_workers)
+        interrupted = False
+        try:
             futures = [executor.submit(_worker, i, p) for i, p in enumerate(file_paths)]
-            for future in futures:
+            for future in as_completed(futures):
                 if self.isInterruptionRequested():
-                    executor.shutdown(wait=False, cancel_futures=True)
+                    interrupted = True
                     return
                 try:
                     idx, meta = future.result()
@@ -369,9 +376,12 @@ class LibraryScannerThread(QThread):
                         try:
                             self.metadata_updated.emit(idx, meta)
                         except RuntimeError:
-                            break
+                            interrupted = True
+                            return
                 except Exception:
                     pass
+        finally:
+            executor.shutdown(wait=not interrupted, cancel_futures=interrupted)
 
         final_tracks = [t for t in enriched_tracks if t is not None]
         try:
@@ -431,7 +441,6 @@ def _get_track_download_timestamp(t: Dict[str, Any]) -> float:
     if ts <= 0:
         ts = float(t.get("file_mtime") or 0.0)
 
-    t["_resolved_mtime"] = ts
     return ts
 
 

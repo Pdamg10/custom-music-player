@@ -1,24 +1,64 @@
+# Python & entornos virtuales
 __pycache__/
 *.py[cod]
 *$py.class
+*.egg-info/
+.venv/
+venv/
+env/
+
+# Compilación y empaquetado
+build/
+dist/
+*.spec
+!CustomMusicPlayer.spec
+!windows/CustomMusicPlayer.spec
+
+# Datos locales, cachés, logs y secretos
+.env
+.env.*
+*.log
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+*.tmp
+*.bak
+
+# IDEs, sistema operativo y tooling de pruebas/worktrees
 .vscode/
 .idea/
+*.code-workspace
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+Desktop.ini
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+.worktrees/
+*.worktrees/
+
+# Tooling interno / documentación de agentes AI (se mantiene local, fuera de GitHub)
+AGENTS.md
+.ai-adapters/
+context/
+docs/standards/
+templates/
+workflow/
+
+# Imágenes sueltas (preservando assets de Linux y Windows)
 *.png
 !ui/assets/*.png
 !assets/*.png
 !assets/*.ico
 !assets/icons/
 !assets/icons/*.png
-build/
-dist/
-*.spec
-!CustomMusicPlayer.spec
-.gradle/
-android/.gradle/
-android/.artifacts/
-android/.kotlin/
-android/app/build/
-android/build/
-android/local.properties
-*.apk
-CustomMusicPlayer.apk
+!windows/assets/*.png
+!windows/assets/*.ico
+!windows/assets/icons/
+!windows/assets/icons/*.png

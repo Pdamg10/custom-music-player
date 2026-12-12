@@ -254,55 +254,40 @@ def show_track_context_menu(
                 "No se pudo remover la pista: el motor de audio no está disponible o no soporta remoción de cola.",
             )
 
-    elif chosen_action == act_set_cover:
-        filter_str = (
-            "Medios soportados (*.png *.jpg *.jpeg *.webp *.jfif *.bmp *.gif *.mp4 *.webm *.mkv *.avi *.mov *.wmv *.flv *.m4v *.ts *.ogv *.3gp);;"
-            "Videos (*.mp4 *.webm *.mkv *.avi *.mov *.wmv *.flv *.m4v *.ts *.ogv *.3gp);;"
-            "Imágenes y GIFs (*.png *.jpg *.jpeg *.webp *.jfif *.bmp *.gif);;"
-            "Todos los archivos (*)"
-        )
-        file_path_selected, _ = QFileDialog.getOpenFileName(
-            parent_widget,
-            f"Asignar Carátula — {title or 'Canción'}",
-            "",
-            filter_str,
-        )
-        if file_path_selected and os.path.exists(file_path_selected):
+    elif chosen_action == act_set_cover or (act_reset_cover and chosen_action == act_reset_cover):
+        def _sync_custom_art(new_art: str) -> None:
             identifier = track_id or file_path
-            db.set_track_custom_art(identifier, file_path_selected)
-            track_meta["custom_art_url"] = file_path_selected
-
-            # Sincronizar en vivo con audio_engine si existe
+            db.set_track_custom_art(identifier, new_art)
+            track_meta["custom_art_url"] = new_art
             if audio_engine and hasattr(audio_engine, "playlist"):
                 for t in getattr(audio_engine, "playlist", []):
                     if (track_id and t.get("track_id") == track_id) or (file_path and (t.get("file_path") or t.get("path")) == file_path):
-                        t["custom_art_url"] = file_path_selected
+                        t["custom_art_url"] = new_art
                 cur_meta = getattr(audio_engine, "current_metadata", {})
                 if (track_id and cur_meta.get("track_id") == track_id) or (file_path and (cur_meta.get("file_path") or cur_meta.get("path")) == file_path):
-                    cur_meta["custom_art_url"] = file_path_selected
+                    cur_meta["custom_art_url"] = new_art
                     if hasattr(audio_engine, "metadata_changed"):
                         audio_engine.metadata_changed.emit(cur_meta)
-
             if on_playlist_changed:
                 on_playlist_changed()
 
-    elif act_reset_cover and chosen_action == act_reset_cover:
-        identifier = track_id or file_path
-        db.set_track_custom_art(identifier, "")
-        track_meta["custom_art_url"] = ""
-
-        if audio_engine and hasattr(audio_engine, "playlist"):
-            for t in getattr(audio_engine, "playlist", []):
-                if (track_id and t.get("track_id") == track_id) or (file_path and (t.get("file_path") or t.get("path")) == file_path):
-                    t["custom_art_url"] = ""
-            cur_meta = getattr(audio_engine, "current_metadata", {})
-            if (track_id and cur_meta.get("track_id") == track_id) or (file_path and (cur_meta.get("file_path") or cur_meta.get("path")) == file_path):
-                cur_meta["custom_art_url"] = ""
-                if hasattr(audio_engine, "metadata_changed"):
-                    audio_engine.metadata_changed.emit(cur_meta)
-
-        if on_playlist_changed:
-            on_playlist_changed()
+        if chosen_action == act_set_cover:
+            filter_str = (
+                "Medios soportados (*.png *.jpg *.jpeg *.webp *.jfif *.bmp *.gif *.mp4 *.webm *.mkv *.avi *.mov *.wmv *.flv *.m4v *.ts *.ogv *.3gp);;"
+                "Videos (*.mp4 *.webm *.mkv *.avi *.mov *.wmv *.flv *.m4v *.ts *.ogv *.3gp);;"
+                "Imágenes y GIFs (*.png *.jpg *.jpeg *.webp *.jfif *.bmp *.gif);;"
+                "Todos los archivos (*)"
+            )
+            file_path_selected, _ = QFileDialog.getOpenFileName(
+                parent_widget,
+                f"Asignar Carátula — {title or 'Canción'}",
+                "",
+                filter_str,
+            )
+            if file_path_selected and os.path.exists(file_path_selected):
+                _sync_custom_art(file_path_selected)
+        else:
+            _sync_custom_art("")
 
 
 def show_playlist_context_menu(

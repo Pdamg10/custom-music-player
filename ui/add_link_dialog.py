@@ -1,17 +1,20 @@
 import os
 from typing import Optional
 
+from PyQt6 import sip
 from PyQt6.QtCore import Qt, pyqtSignal, QTimer
-from PyQt6.QtGui import QColor, QFont, QGuiApplication
+from PyQt6.QtGui import QFont, QGuiApplication
 from PyQt6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QLabel, QLineEdit,
-    QPushButton, QProgressBar, QFrame, QWidget, QGraphicsDropShadowEffect,
+    QPushButton, QProgressBar, QFrame, QWidget,
     QFileDialog
 )
 
 from online_stream_manager import (
     is_supported_media_url, detect_url_provider, LinkResolverWorker
 )
+
+_RETIRING_LINK_WORKERS: set = set()
 
 
 class AddLinkDialog(QDialog):
@@ -353,13 +356,47 @@ class AddLinkDialog(QDialog):
         self.progress_bar.setValue(0)
         self.progress_bar.show()
 
-        self.worker = LinkResolverWorker(url, mode=mode, format_type=format_type, download_dir=self.download_dir, parent=self)
+        self._retire_worker()
+        self.worker = LinkResolverWorker(url, mode=mode, format_type=format_type, download_dir=self.download_dir, parent=None)
         self.worker.status_updated.connect(self._on_worker_status)
         self.worker.progress_updated.connect(self._on_worker_progress)
         self.worker.stream_ready.connect(self._on_stream_ready)
         self.worker.download_finished.connect(self._on_download_finished)
         self.worker.failed.connect(self._on_worker_failed)
+        self.worker.finished.connect(lambda w=self.worker: self._on_worker_finished(w))
         self.worker.start()
+
+    def _on_worker_finished(self, w: LinkResolverWorker) -> None:
+        if self.worker is w:
+            self.worker = None
+        _RETIRING_LINK_WORKERS.discard(w)
+        try:
+            w.deleteLater()
+        except Exception:
+            pass
+
+    def _retire_worker(self) -> None:
+        w = self.worker
+        if w is None:
+            return
+        self.worker = None
+        for sig in (w.status_updated, w.progress_updated, w.stream_ready, w.download_finished, w.failed):
+            try:
+                sig.disconnect()
+            except Exception:
+                pass
+        if w.isRunning():
+            w.requestInterruption()
+            _RETIRING_LINK_WORKERS.add(w)
+            try:
+                w.finished.connect(lambda worker=w: (_RETIRING_LINK_WORKERS.discard(worker), worker.deleteLater()))
+            except Exception:
+                pass
+        else:
+            try:
+                w.deleteLater()
+            except Exception:
+                pass
 
     def _on_worker_status(self, message: str) -> None:
         self.lbl_status.setStyleSheet("color: #00e5ff; border: none;")
@@ -372,17 +409,13 @@ class AddLinkDialog(QDialog):
         self.lbl_status.setStyleSheet("color: #00e676; border: none;")
         self.lbl_status.setText(f"✓ Reproduciendo: {track_meta.get('title', 'Audio')}")
         self.track_resolved.emit(track_meta, True)
-        if self.worker and self.worker.isRunning():
-            self.worker.wait(300)
-        QTimer.singleShot(300, self.accept)
+        QTimer.singleShot(300, lambda: self.accept() if not sip.isdeleted(self) else None)
 
     def _on_download_finished(self, track_meta: dict) -> None:
         self.lbl_status.setStyleSheet("color: #00e676; border: none;")
         self.lbl_status.setText(f"✓ Guardado: {track_meta.get('title', 'Descarga')}")
         self.track_resolved.emit(track_meta, False)
-        if self.worker and self.worker.isRunning():
-            self.worker.wait(300)
-        QTimer.singleShot(500, self.accept)
+        QTimer.singleShot(500, lambda: self.accept() if not sip.isdeleted(self) else None)
 
     def _on_worker_failed(self, err_msg: str) -> None:
         self.progress_bar.hide()
@@ -395,17 +428,11 @@ class AddLinkDialog(QDialog):
         self.lbl_status.setText(f"✕ Error: {err_msg[:65]}...")
 
     def closeEvent(self, event) -> None:
-        if self.worker and self.worker.isRunning():
-            self.worker.requestInterruption()
-            self.worker.quit()
-            self.worker.wait(300)
+        self._retire_worker()
         super().closeEvent(event)
 
     def reject(self) -> None:
-        if self.worker and self.worker.isRunning():
-            self.worker.requestInterruption()
-            self.worker.quit()
-            self.worker.wait(300)
+        self._retire_worker()
         super().reject()
 
     # Permitir arrastrar la ventana sin marco
@@ -415,6 +442,10 @@ class AddLinkDialog(QDialog):
             event.accept()
 
     def mouseMoveEvent(self, event) -> None:
-        if event.buttons() == Qt.MouseButton.LeftButton and self._drag_pos:
+        if (event.buttons() & Qt.MouseButton.LeftButton) and self._drag_pos:
             self.move(event.globalPosition().toPoint() - self._drag_pos)
             event.accept()
+
+    def mouseReleaseEvent(self, event) -> None:
+        self._drag_pos = None
+        super().mouseReleaseEvent(event)

@@ -2,6 +2,7 @@ import os
 import random
 import time
 from typing import Optional, Any, List
+from PyQt6 import sip
 from PyQt6.QtCore import Qt, QSize, QPoint, QRect, pyqtSlot, QUrl, QTimer, QRectF, QFileSystemWatcher, pyqtSignal, QEvent, QStandardPaths
 from PyQt6.QtGui import QFont, QPixmap, QAction, QIcon, QPainter, QColor, QPainterPath, QPen, QBrush, QLinearGradient
 from PyQt6.QtWidgets import (
@@ -149,15 +150,14 @@ class WaveformVisualizerWidget(QWidget):
         base_y = h - 2.0
 
         p.setPen(Qt.PenStyle.NoPen)
+        grad = QLinearGradient(0.0, 2.0, 0.0, base_y)
+        grad.setColorAt(0.0, QColor(r, g, b, 240))
+        grad.setColorAt(1.0, QColor(r, g, b, 120))
+        p.setBrush(QBrush(grad))
         for i in range(self.bar_count):
             bx = i * (bar_w + gap)
             bh = max(3.0, self.bar_heights[i] * (h - 4.0))
             by = base_y - bh
-
-            grad = QLinearGradient(bx, by, bx, base_y)
-            grad.setColorAt(0.0, QColor(r, g, b, 240))
-            grad.setColorAt(1.0, QColor(r, g, b, 120))
-            p.setBrush(QBrush(grad))
             p.drawRoundedRect(QRectF(bx, by, bar_w, bh), 1.2, 1.2)
 
         p.end()
@@ -165,6 +165,8 @@ class WaveformVisualizerWidget(QWidget):
 
 class HeadphoneEKGWidget(QWidget):
     """Widget de fondo con carátula (redonda o cuadrada) y barras de ecualizador al ritmo de la música con degradado del tema."""
+    _video_proxy_ready = pyqtSignal(str, str)  # (expected_src_path, proxy_path)
+
     def __init__(
         self,
         parent: Optional[QWidget] = None,
@@ -189,6 +191,8 @@ class HeadphoneEKGWidget(QWidget):
         self.gradient_colors: List[str] = list(gradient_colors) if gradient_colors else [accent_color, accent_color]
         self.art_mode: str = art_mode  # 'auto' o 'custom_always'
         self.cover_shape: str = cover_shape  # 'rounded' o 'circle'
+        self._current_art_path: str = ""
+        self._video_proxy_ready.connect(self._apply_video_proxy, Qt.ConnectionType.QueuedConnection)
 
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setStyleSheet("background: transparent;")
@@ -336,6 +340,16 @@ class HeadphoneEKGWidget(QWidget):
             except Exception:
                 pass
             self._gif_movie = None
+        if hasattr(self, '_video_sink') and self._video_sink:
+            try:
+                self._video_sink.videoFrameChanged.disconnect()
+            except Exception:
+                pass
+            try:
+                self._video_sink.deleteLater()
+            except Exception:
+                pass
+            self._video_sink = None
         if hasattr(self, '_video_player') and self._video_player:
             try:
                 self._video_player.stop()
@@ -343,12 +357,24 @@ class HeadphoneEKGWidget(QWidget):
             except Exception:
                 pass
             self._video_player = None
-            self._video_sink = None
+
+    @pyqtSlot(str, str)
+    def _apply_video_proxy(self, expected_src: str, proxy_p: str) -> None:
+        if sip.isdeleted(self) or self._current_art_path != expected_src:
+            return
+        if hasattr(self, '_video_player') and self._video_player:
+            curr_pos = self._video_player.position()
+            self._video_player.setSource(QUrl.fromLocalFile(proxy_p))
+            self._video_player.setPosition(curr_pos)
+            always_p = (self.art_mode == "custom_always")
+            if not self._suspended and self.isVisible() and (getattr(self, 'is_playing', False) or always_p):
+                self._video_player.play()
 
     def set_album_art(self, pixmap: Optional[QPixmap], art_path: str = "") -> None:
         self.stop_video()
 
         clean_p = clean_art_path(art_path)
+        self._current_art_path = clean_p
         if clean_p and clean_p.lower().endswith(".gif") and os.path.exists(clean_p):
             try:
                 from PyQt6.QtGui import QMovie
@@ -360,7 +386,7 @@ class HeadphoneEKGWidget(QWidget):
                 self._gif_movie.frameChanged.connect(self._on_gif_frame)
                 always_play = (self.art_mode == "custom_always")
                 self._gif_movie.start()
-                if not (getattr(self, 'is_playing', False) or always_play):
+                if self._suspended or not self.isVisible() or not (getattr(self, 'is_playing', False) or always_play):
                     self._gif_movie.setPaused(True)
                 pixmap = self._gif_movie.currentPixmap()
             except Exception as e:
@@ -369,17 +395,12 @@ class HeadphoneEKGWidget(QWidget):
             try:
                 from ui.image_cache import get_video_playback_source
 
-                def _on_ekg_proxy_ready(proxy_p: str):
-                    from PyQt6.QtCore import QTimer
-                    def _switch():
-                        if hasattr(self, '_video_player') and self._video_player:
-                            curr_pos = self._video_player.position()
-                            self._video_player.setSource(QUrl.fromLocalFile(proxy_p))
-                            self._video_player.setPosition(curr_pos)
-                            always_p = (self.art_mode == "custom_always")
-                            if getattr(self, 'is_playing', False) or always_p:
-                                self._video_player.play()
-                    QTimer.singleShot(0, _switch)
+                def _on_ekg_proxy_ready(proxy_p: str, expected: str = clean_p):
+                    if not sip.isdeleted(self):
+                        try:
+                            self._video_proxy_ready.emit(expected, proxy_p)
+                        except RuntimeError:
+                            pass
 
                 play_src = get_video_playback_source(clean_p, on_ready_callback=_on_ekg_proxy_ready)
                 self._video_player = QMediaPlayer(self)
@@ -390,7 +411,7 @@ class HeadphoneEKGWidget(QWidget):
                 self._video_player.setSource(QUrl.fromLocalFile(play_src))
                 self._last_video_frame_time = 0.0
                 always_play = (self.art_mode == "custom_always")
-                if getattr(self, 'is_playing', False) or always_play:
+                if not self._suspended and self.isVisible() and (getattr(self, 'is_playing', False) or always_play):
                     self._video_player.play()
             except Exception as e:
                 print(f"[HeadphoneEKGWidget] Error cargando video: {e}")
@@ -578,6 +599,8 @@ class HeadphoneEKGWidget(QWidget):
 
 class CompactCoverWidget(QWidget):
     """Widget de carátula cuadrada, redonda o corazón con placeholder elegante para Modo Compacto."""
+    _video_proxy_ready = pyqtSignal(str, str)  # (expected_src_path, proxy_path)
+
     def __init__(self, size: int = 220, radius: int = 20, accent_color: str = "#ff1744", cover_shape: str = "rounded", parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
         self._perf = get_performance_profile()
@@ -589,12 +612,14 @@ class CompactCoverWidget(QWidget):
         self.accent_color: str = accent_color
         self.cover_shape: str = cover_shape  # 'rounded', 'circle' o 'heart'
         self.always_play: bool = False
+        self._current_art_path: str = ""
         self.pixmap: Optional[QPixmap] = None
         self._gif_movie: Optional[Any] = None
         self._video_player: Optional[Any] = None
         self._video_audio: Optional[Any] = None
         self._video_sink: Optional[Any] = None
         self._last_video_frame_time: float = 0.0
+        self._video_proxy_ready.connect(self._apply_video_proxy, Qt.ConnectionType.QueuedConnection)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setStyleSheet("background: transparent;")
         self.setFixedSize(size, size)
@@ -648,6 +673,16 @@ class CompactCoverWidget(QWidget):
             except Exception:
                 pass
             self._gif_movie = None
+        if hasattr(self, '_video_sink') and self._video_sink:
+            try:
+                self._video_sink.videoFrameChanged.disconnect()
+            except Exception:
+                pass
+            try:
+                self._video_sink.deleteLater()
+            except Exception:
+                pass
+            self._video_sink = None
         if hasattr(self, '_video_player') and self._video_player:
             try:
                 self._video_player.stop()
@@ -656,12 +691,24 @@ class CompactCoverWidget(QWidget):
                 pass
             self._video_player = None
             self._video_audio = None
-            self._video_sink = None
+
+    @pyqtSlot(str, str)
+    def _apply_video_proxy(self, expected_src: str, proxy_p: str) -> None:
+        if sip.isdeleted(self) or self._current_art_path != expected_src:
+            return
+        if hasattr(self, '_video_player') and self._video_player:
+            curr_pos = self._video_player.position()
+            self._video_player.setSource(QUrl.fromLocalFile(proxy_p))
+            self._video_player.setPosition(curr_pos)
+            always_p = getattr(self, 'always_play', False)
+            if not self._suspended and self.isVisible() and (self.is_playing or always_p):
+                self._video_player.play()
 
     def set_pixmap(self, pixmap: Optional[QPixmap], art_path: str = "") -> None:
         self.stop_video()
         pix = pixmap
         clean_p = clean_art_path(art_path)
+        self._current_art_path = clean_p
         if clean_p and clean_p.lower().endswith(".gif") and os.path.exists(clean_p):
             try:
                 from PyQt6.QtGui import QMovie
@@ -670,7 +717,7 @@ class CompactCoverWidget(QWidget):
                 self._gif_movie.setSpeed(100)
                 always_play = getattr(self, 'always_play', False)
                 self._gif_movie.start()
-                if not (getattr(self, 'is_playing', False) or always_play):
+                if self._suspended or not self.isVisible() or not (getattr(self, 'is_playing', False) or always_play):
                     self._gif_movie.setPaused(True)
                 pix = self._gif_movie.currentPixmap()
                 self._gif_movie.frameChanged.connect(self._on_compact_gif_frame)
@@ -680,17 +727,12 @@ class CompactCoverWidget(QWidget):
             try:
                 from ui.image_cache import get_video_playback_source
 
-                def _on_compact_proxy_ready(proxy_p: str):
-                    from PyQt6.QtCore import QTimer
-                    def _switch():
-                        if hasattr(self, '_video_player') and self._video_player:
-                            curr_pos = self._video_player.position()
-                            self._video_player.setSource(QUrl.fromLocalFile(proxy_p))
-                            self._video_player.setPosition(curr_pos)
-                            always_p = getattr(self, 'always_play', False)
-                            if self.is_playing or always_p:
-                                self._video_player.play()
-                    QTimer.singleShot(0, _switch)
+                def _on_compact_proxy_ready(proxy_p: str, expected: str = clean_p):
+                    if not sip.isdeleted(self):
+                        try:
+                            self._video_proxy_ready.emit(expected, proxy_p)
+                        except RuntimeError:
+                            pass
 
                 play_src = get_video_playback_source(clean_p, on_ready_callback=_on_compact_proxy_ready)
                 self._video_player = QMediaPlayer(self)
@@ -701,7 +743,7 @@ class CompactCoverWidget(QWidget):
                 self._video_player.setSource(QUrl.fromLocalFile(play_src))
                 self._last_video_frame_time = 0.0
                 always_play = getattr(self, 'always_play', False)
-                if self.is_playing or always_play:
+                if not self._suspended and self.isVisible() and (self.is_playing or always_play):
                     self._video_player.play()
             except Exception as e:
                 print(f"[CompactCoverWidget] Error cargando video: {e}")
@@ -817,9 +859,11 @@ class CompactCoverWidget(QWidget):
 class BackgroundContainer(QWidget):
     """Widget contenedor principal con bordes redondeados, galería de fondos e intercala imágenes con transición suave (cross-fade)."""
     image_changed = pyqtSignal(str)
+    _video_proxy_ready = pyqtSignal(str, str)  # (expected_bg_path, proxy_path)
 
     def __init__(self, parent: Optional[QWidget] = None, bg_path: Optional[str] = None, interval_sec: int = 15, folder_path: Optional[str] = None, enabled: bool = True, aspect_mode: str = "fit", accent_color: str = "#ff1744", theme_mode: str = "gradient_auto", gradient_colors: Optional[List[str]] = None, background_type: str = "gradient") -> None:
         super().__init__(parent)
+        self._video_proxy_ready.connect(self._apply_bg_video_proxy, Qt.ConnectionType.QueuedConnection)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setStyleSheet("background: transparent;")
         self.current_pixmap: Optional[QPixmap] = None
@@ -982,24 +1026,33 @@ class BackgroundContainer(QWidget):
         self.is_video_active = True
         self.is_wallpaper_video = True
 
-        def _on_bg_proxy_ready(proxy_p: str):
-            from PyQt6.QtCore import QTimer
-            def _switch():
-                if getattr(self, 'is_video_active', False) and getattr(self, 'bg_path', '') == clean_p:
-                    if self.video_player:
-                        curr_pos = self.video_player.position()
-                        self.video_player.setSource(QUrl.fromLocalFile(proxy_p))
-                        self.video_player.setPosition(curr_pos)
-                        self.video_player.play()
-            QTimer.singleShot(0, _switch)
+        def _on_bg_proxy_ready(proxy_p: str, expected: str = clean_p):
+            if not sip.isdeleted(self):
+                try:
+                    self._video_proxy_ready.emit(expected, proxy_p)
+                except RuntimeError:
+                    pass
 
         from ui.image_cache import get_video_playback_source
         play_src = get_video_playback_source(clean_p, on_ready_callback=_on_bg_proxy_ready)
         curr_src = self.video_player.source().toLocalFile() if self.video_player.source() else ""
         if curr_src != play_src:
             self.video_player.setSource(QUrl.fromLocalFile(play_src))
-        self.video_player.play()
+        if not self._suspended and self.isVisible():
+            self.video_player.play()
         self.update()
+
+    @pyqtSlot(str, str)
+    def _apply_bg_video_proxy(self, expected_bg: str, proxy_p: str) -> None:
+        if sip.isdeleted(self):
+            return
+        if getattr(self, 'is_video_active', False) and getattr(self, 'bg_path', '') == expected_bg:
+            if self.video_player:
+                curr_pos = self.video_player.position()
+                self.video_player.setSource(QUrl.fromLocalFile(proxy_p))
+                self.video_player.setPosition(curr_pos)
+                if not self._suspended and self.isVisible():
+                    self.video_player.play()
 
     def _stop_bg_gif(self) -> None:
         if hasattr(self, '_bg_gif') and self._bg_gif:
@@ -1301,7 +1354,7 @@ class BackgroundContainer(QWidget):
         if self.current_pixmap and not self.current_pixmap.isNull():
             opacity = base_opacity * (1.0 - self.fade_progress) if self.is_transitioning else base_opacity
             p.setOpacity(opacity)
-            curr_key = (id(self.current_pixmap), int(w), int(h), qt_aspect_mode)
+            curr_key = (self.current_pixmap.cacheKey(), int(w), int(h), qt_aspect_mode)
             if self._cached_scaled_current is None or self._cached_current_key != curr_key:
                 self._cached_scaled_current = self.current_pixmap.scaled(
                     int(w), int(h),
@@ -1317,7 +1370,7 @@ class BackgroundContainer(QWidget):
         # 3. Renderizado de la siguiente imagen durante la transición (Cross-fade)
         if self.is_transitioning and self.next_pixmap and not self.next_pixmap.isNull():
             p.setOpacity(base_opacity * self.fade_progress)
-            next_key = (id(self.next_pixmap), int(w), int(h), qt_aspect_mode)
+            next_key = (self.next_pixmap.cacheKey(), int(w), int(h), qt_aspect_mode)
             if self._cached_scaled_next is None or self._cached_next_key != next_key:
                 self._cached_scaled_next = self.next_pixmap.scaled(
                     int(w), int(h),
@@ -2692,7 +2745,10 @@ class FloatingMusicPlayer(QWidget):
             font_family=getattr(self, "font_family", "Sans Serif"),
             parent=self,
         )
-        dlg.exec()
+        try:
+            dlg.exec()
+        finally:
+            dlg.deleteLater()
 
     def open_add_link_dialog(self) -> None:
         """Abre el diálogo para agregar/reproducir música desde YouTube o Spotify (Online / Offline)."""
@@ -2713,7 +2769,10 @@ class FloatingMusicPlayer(QWidget):
             parent=self
         )
         dlg.track_resolved.connect(self._on_link_track_resolved)
-        dlg.exec()
+        try:
+            dlg.exec()
+        finally:
+            dlg.deleteLater()
 
     def _on_link_track_resolved(self, track_meta: dict, play_now: bool = True) -> None:
         """Maneja la pista agregada desde un enlace de YouTube o Spotify."""
@@ -2740,7 +2799,10 @@ class FloatingMusicPlayer(QWidget):
         mode_cfg = self.config.get_personalization(target_mode)
         dlg = PersonalizationDialog(current_config=mode_cfg, mode=target_mode, parent=self)
         dlg.settings_saved.connect(self._on_personalization_saved)
-        dlg.exec()
+        try:
+            dlg.exec()
+        finally:
+            dlg.deleteLater()
 
     def _on_personalization_saved(self, new_cfg: dict, mode: str = "normal") -> None:
         target_mode = "normal" if mode in ("normal", "small", None) else mode
@@ -3297,8 +3359,9 @@ class FloatingMusicPlayer(QWidget):
         self.tray_icon.setIcon(QIcon(pix))
         self.tray_icon.setToolTip("Custom Floating Music Player")
 
-        # Menú contextual de la bandeja
-        tray_menu = QMenu()
+        # Menú contextual de la bandeja (referencia persistente para evitar recolección por GC)
+        tray_menu = QMenu(self)
+        self.tray_menu = tray_menu
         tray_menu.setStyleSheet(MAIN_STYLE)
 
         show_hide_act = QAction("👁️ Mostrar / Ocultar (Ctrl+H)", self)
@@ -3829,24 +3892,54 @@ class FloatingMusicPlayer(QWidget):
         if active_art.startswith("http://") or active_art.startswith("https://"):
             pix = get_cached_pixmap(active_art, 250, 250)
             if not pix or pix.isNull():
-                req = QNetworkRequest(QUrl(active_art))
-                self.net_manager.get(req)
+                failed_urls = getattr(self, "_failed_art_urls", None)
+                if failed_urls is None:
+                    self._failed_art_urls = set()
+                    failed_urls = self._failed_art_urls
+                inflight_urls = getattr(self, "_inflight_art_urls", None)
+                if inflight_urls is None:
+                    self._inflight_art_urls = set()
+                    inflight_urls = self._inflight_art_urls
+                if active_art in failed_urls:
+                    self.set_art_placeholder()
+                    return
+                if active_art not in inflight_urls:
+                    inflight_urls.add(active_art)
+                    req = QNetworkRequest(QUrl(active_art))
+                    self.net_manager.get(req)
                 return
 
         self._apply_resolved_album_art_for_mode(current_mode, active_art, p_active)
 
     @pyqtSlot(QNetworkReply)
     def _on_art_download_finished(self, reply: QNetworkReply):
+        url_str = reply.url().toString()
+        inflight_urls = getattr(self, "_inflight_art_urls", None)
+        if inflight_urls is not None:
+            inflight_urls.discard(url_str)
+        failed_urls = getattr(self, "_failed_art_urls", None)
+        if failed_urls is None:
+            self._failed_art_urls = set()
+            failed_urls = self._failed_art_urls
+
+        is_current = (url_str == (self.current_art_url or ""))
         if reply.error() == QNetworkReply.NetworkError.NoError:
             data = reply.readAll()
             pixmap = QPixmap()
             pixmap.loadFromData(data)
-            url_str = reply.url().toString()
-            from ui.image_cache import put_cached_pixmap
-            put_cached_pixmap(url_str, pixmap)
-            self.load_album_art(self.current_art_url)
+            if not pixmap.isNull():
+                from ui.image_cache import put_cached_pixmap
+                put_cached_pixmap(url_str, pixmap)
+                if is_current:
+                    self.load_album_art(self.current_art_url)
+            else:
+                failed_urls.add(url_str)
+                if is_current:
+                    self.set_art_placeholder()
         else:
-            self.set_art_placeholder()
+            failed_urls.add(url_str)
+            if is_current:
+                self.set_art_placeholder()
         reply.deleteLater()
 
     def _apply_resolved_album_art_for_mode(self, current_mode: str, active_art: str, p_active: dict) -> None:
@@ -4157,7 +4250,8 @@ class FloatingMusicPlayer(QWidget):
         if not getattr(self, 'auto_extract_wallpaper_color', True):
             return
 
-        pix = get_cached_pixmap(image_path, 0, 0)
+        # Decodificación reducida (160x160) para extraer paleta sin cargar el wallpaper 4K completo en RAM
+        pix = get_cached_pixmap(image_path, 160, 160)
         if not pix or pix.isNull():
             pix = QPixmap(image_path)
 

@@ -381,16 +381,19 @@ if HAS_DBUS_NEXT:
             return True
 
         def _safe_emit(self, changed_props: Dict[str, Any]):
-            if self.loop and self.loop.is_running():
+            with self._lock:
+                loop = self.loop
+            if loop and loop.is_running():
                 try:
-                    self.loop.call_soon_threadsafe(self.emit_properties_changed, changed_props)
+                    loop.call_soon_threadsafe(self.emit_properties_changed, changed_props)
                 except Exception:
                     pass
 
         def _on_status_changed(self, status: str):
+            val = str(status or "Stopped")
             with self._lock:
-                self._playback_status = str(status or "Stopped")
-            self._safe_emit({"PlaybackStatus": self._playback_status})
+                self._playback_status = val
+            self._safe_emit({"PlaybackStatus": val})
 
         def _on_metadata_changed(self, meta: dict):
             with self._lock:
@@ -405,14 +408,16 @@ if HAS_DBUS_NEXT:
             self._safe_emit({"Volume": clamped})
 
         def _on_loop_changed(self, loop: str):
+            val = str(loop or "None")
             with self._lock:
-                self._loop_status = str(loop or "None")
-            self._safe_emit({"LoopStatus": self._loop_status})
+                self._loop_status = val
+            self._safe_emit({"LoopStatus": val})
 
         def _on_shuffle_changed(self, shuf: bool):
+            val = bool(shuf)
             with self._lock:
-                self._shuffle = bool(shuf)
-            self._safe_emit({"Shuffle": self._shuffle})
+                self._shuffle = val
+            self._safe_emit({"Shuffle": val})
 
         def _on_position_ms_changed(self, pos_ms: int):
             with self._lock:

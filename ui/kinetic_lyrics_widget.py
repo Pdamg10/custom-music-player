@@ -481,8 +481,16 @@ class KineticLyricsWidget(QWidget):
                 self._anim_progress = 1.0
             self.update()
 
+    def set_suspended(self, suspended: bool) -> None:
+        self._suspended = bool(suspended)
+        if self._suspended and self._anim_timer.isActive():
+            self._anim_timer.stop()
+        elif not self._suspended and self.isVisible() and self._visual_style == "typewriter" and self._current_line_text:
+            if not self._anim_timer.isActive():
+                self._anim_timer.start()
+
     def _on_anim_tick(self) -> None:
-        if not self.isVisible():
+        if getattr(self, "_suspended", False) or not self.isVisible():
             self._anim_timer.stop()
             return
         elapsed = time.monotonic() - self._anim_start_ts
@@ -1148,45 +1156,6 @@ class KineticLyricsWidget(QWidget):
                 opacity=min(1.0, 0.35 + 0.65 * t_ease),
             )
 
-        # 3. Pie limpio: Romaji + Traducción + Preview sutil de la siguiente línea
-        footer_y = stage_h + 4.0
-        if self._current_romaji_text:
-            f_rom = QFont(self._font_family, 11, QFont.Weight.DemiBold)
-            p.setFont(f_rom)
-            p.setPen(QColor(255, 224, 130, 225))
-            p.drawText(
-                QRectF(24.0, footer_y, w - 48.0, 24.0),
-                Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextSingleLine,
-                self._current_romaji_text,
-            )
-            footer_y += 24.0
-
-        if self._current_sub_text:
-            f_sub = QFont(self._font_family, 12, QFont.Weight.Bold)
-            f_sub.setItalic(True)
-            p.setFont(f_sub)
-            p.setPen(QColor(0, 0, 0, 190))
-            p.drawText(
-                QRectF(25.0, footer_y + 1.0, w - 48.0, 36.0),
-                Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap,
-                self._current_sub_text,
-            )
-            p.setPen(qc_accent.lighter(135))
-            p.drawText(
-                QRectF(24.0, footer_y, w - 48.0, 36.0),
-                Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap,
-                self._current_sub_text,
-            )
-            footer_y += 38.0
-
-        if self._next_line_text and footer_y < h - 18.0:
-            f_next = QFont(self._font_family, 10, QFont.Weight.Medium)
-            p.setFont(f_next)
-            p.setPen(QColor(255, 255, 255, 110))
-            p.drawText(
-                QRectF(28.0, h - 30.0, w - 56.0, 22.0),
-                Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextSingleLine,
-                self._next_line_text,
-            )
-
+        # 3. Pie limpio compartido: Romaji + Traducción + Preview sutil de la siguiente línea
+        self._draw_footer(p, w, h, stage_h + 4.0, qc_accent)
         p.end()

@@ -12,8 +12,16 @@ USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Ge
 SOLR_SEARCH_URL = "https://solr.sscdn.co/letras/m5/?q={query}&wt=json"
 
 
+_NON_WORD_SPACE_RE = re.compile(r'[^\w\s]')
+_NON_WORD_RE = re.compile(r'\W+')
+
+
 def _clean_word_set(text: str) -> set:
     return set(re.findall(r'\w+', (text or "").lower()))
+
+
+def _normalize_line(text: str) -> str:
+    return _NON_WORD_SPACE_RE.sub('', text or '').lower().strip()
 
 
 def search_letras(query: str, artist: str = "") -> List[Dict[str, Any]]:
@@ -42,16 +50,17 @@ def search_letras(query: str, artist: str = "") -> List[Dict[str, Any]]:
             valid_docs = [d for d in docs if d.get("dns") and d.get("url")]
 
             if artist and artist.strip() and valid_docs:
-                clean_artist_norm = re.sub(r'[^a-zA-Z0-9]', '', artist).lower()
-                def artist_rank(d: dict) -> int:
-                    d_art = re.sub(r'[^a-zA-Z0-9]', '', d.get("art", "")).lower()
-                    d_dns = re.sub(r'[^a-zA-Z0-9]', '', d.get("dns", "")).lower()
-                    if clean_artist_norm in d_art or clean_artist_norm in d_dns:
-                        return 0
-                    if d_art in clean_artist_norm or d_dns in clean_artist_norm:
-                        return 1
-                    return 2
-                valid_docs.sort(key=artist_rank)
+                clean_artist_norm = _NON_WORD_RE.sub('', artist).lower()
+                if clean_artist_norm:
+                    def artist_rank(d: dict) -> int:
+                        d_art = _NON_WORD_RE.sub('', d.get("art", "")).lower()
+                        d_dns = _NON_WORD_RE.sub('', d.get("dns", "")).lower()
+                        if (d_art and clean_artist_norm in d_art) or (d_dns and clean_artist_norm in d_dns):
+                            return 0
+                        if (d_art and d_art in clean_artist_norm) or (d_dns and d_dns in clean_artist_norm):
+                            return 1
+                        return 2
+                    valid_docs.sort(key=artist_rank)
 
             return valid_docs
     except Exception as exc:
@@ -147,17 +156,23 @@ def align_lyrics_with_translation(lyrics_lines_texts: List[str], pairs: List[Tup
     if not lyrics_lines_texts or not pairs:
         return []
 
+    # Pre-normalizar pares una sola vez (evita O(N*M) recompilaciones de regex)
+    normalized_pairs = [(orig_p, trans_p, _normalize_line(orig_p), _clean_word_set(orig_p)) for orig_p, trans_p in pairs]
     aligned: List[str] = []
     pair_idx = 0
-    num_pairs = len(pairs)
+    num_pairs = len(normalized_pairs)
 
     for line in lyrics_lines_texts:
-        line_clean = re.sub(r'[^a-zA-Z0-9\s]', '', line).lower().strip()
+        line_clean = _normalize_line(line)
+        if not line_clean:
+            aligned.append(line)
+            continue
+
         matched_translations: List[str] = []
+        words_l = _clean_word_set(line)
 
         while pair_idx < num_pairs:
-            orig_p, trans_p = pairs[pair_idx]
-            orig_p_clean = re.sub(r'[^a-zA-Z0-9\s]', '', orig_p).lower().strip()
+            _, trans_p, orig_p_clean, words_p = normalized_pairs[pair_idx]
 
             if not orig_p_clean:
                 pair_idx += 1
@@ -169,8 +184,6 @@ def align_lyrics_with_translation(lyrics_lines_texts: List[str], pairs: List[Tup
                 pair_idx += 1
             else:
                 # 2. Coincidencia por conjunto de palabras con umbral >= 65%
-                words_p = _clean_word_set(orig_p)
-                words_l = _clean_word_set(line)
                 if words_p and words_l and (len(words_p.intersection(words_l)) / len(words_p)) >= 0.65:
                     matched_translations.append(trans_p)
                     pair_idx += 1
@@ -182,8 +195,7 @@ def align_lyrics_with_translation(lyrics_lines_texts: List[str], pairs: List[Tup
         else:
             # Búsqueda global de rescate si el cursor secuencial se desfasó
             best_t: Optional[str] = None
-            for p_orig, p_trans in pairs:
-                p_clean = re.sub(r'[^a-zA-Z0-9\s]', '', p_orig).lower().strip()
+            for _, p_trans, p_clean, _ in normalized_pairs:
                 if p_clean and (p_clean in line_clean or line_clean in p_clean):
                     best_t = p_trans
                     break

@@ -80,8 +80,6 @@ def clean_art_path(path_or_url: Any) -> str:
         clean = urllib.parse.unquote(clean[7:])
     elif clean.startswith("file:"):
         clean = urllib.parse.unquote(clean[5:])
-    else:
-        clean = urllib.parse.unquote(clean)
     return os.path.expanduser(clean.strip("'\""))
 
 
@@ -185,8 +183,9 @@ def extract_video_thumbnail(video_path: str, allow_blocking: Optional[bool] = No
     return ""
 
 
+_VIDEO_PROBE_LOCK = threading.Lock()
 _VIDEO_PROBE_CACHE: Dict[str, Tuple[float, int, int, float]] = {}
-_VALID_MP4_CACHE: Dict[str, Tuple[float, bool]] = {}
+_VIDEO_PROBE_MAX_ITEMS = 256
 
 
 def get_video_playback_source(video_path: str, on_ready_callback: Optional[Callable[[str], None]] = None) -> str:
@@ -207,7 +206,8 @@ def get_video_playback_source(video_path: str, on_ready_callback: Optional[Calla
 
     try:
         mtime = os.path.getmtime(clean_p)
-        cached_probe = _VIDEO_PROBE_CACHE.get(clean_p)
+        with _VIDEO_PROBE_LOCK:
+            cached_probe = _VIDEO_PROBE_CACHE.get(clean_p)
         if cached_probe and cached_probe[0] == mtime:
             w_val, h_val, fps_val = cached_probe[1], cached_probe[2], cached_probe[3]
             if 0 < max(w_val, h_val) <= max_dim and fps_val <= (max_fps + 0.5):
@@ -256,7 +256,10 @@ def get_video_playback_source(video_path: str, on_ready_callback: Optional[Calla
                                     fps_val = float(num) / float(den)
                             elif fps_str:
                                 fps_val = float(fps_str)
-                    _VIDEO_PROBE_CACHE[clean_p] = (mtime, w_val, h_val, fps_val)
+                    with _VIDEO_PROBE_LOCK:
+                        if len(_VIDEO_PROBE_CACHE) >= _VIDEO_PROBE_MAX_ITEMS:
+                            _VIDEO_PROBE_CACHE.pop(next(iter(_VIDEO_PROBE_CACHE)))
+                        _VIDEO_PROBE_CACHE[clean_p] = (mtime, w_val, h_val, fps_val)
                 except Exception:
                     pass
 
@@ -396,7 +399,6 @@ def get_cached_pixmap(path_or_url: str, width: int = 129, height: int = 110) -> 
         if thumb and os.path.exists(thumb):
             clean_path = thumb
         else:
-            _PIXMAP_CACHE[(clean_path, width, height)] = None
             return None
 
     cache_key = (clean_path, width, height)
@@ -421,6 +423,7 @@ def get_cached_pixmap(path_or_url: str, width: int = 129, height: int = 110) -> 
         return base_pix
 
     if not os.path.exists(clean_path) or not os.path.isfile(clean_path):
+        _trim_cache_if_needed(_PIXMAP_CACHE)
         _PIXMAP_CACHE[cache_key] = None
         return None
 

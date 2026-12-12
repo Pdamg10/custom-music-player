@@ -1,3 +1,4 @@
+import html as html_mod
 from typing import Optional, List, Dict, Any
 from PyQt6.QtCore import Qt, pyqtSignal, QTimer, QPoint, QPropertyAnimation, QEasingCurve, QThread
 from PyQt6.QtGui import QFont, QMouseEvent, QActionGroup, QColor
@@ -84,7 +85,6 @@ class LyricLineWidget(QLabel):
 
     def set_theme_palette(self, palette: Dict[str, Any]) -> None:
         self.theme_palette = dict(palette or {})
-        self._sync_shadow_effect()
         self._update_style()
 
     def set_active(self, active: bool, accent_color: str = "") -> None:
@@ -127,14 +127,12 @@ class LyricLineWidget(QLabel):
         trans_text = self.translated_text.strip() if has_translation else ""
 
         def build_html(orig_style: str, rom_style: str, trans_style: str) -> str:
-            # Fila 1: Idioma original (Kanji + Hiragana para japonés)
-            rows = [f"<span style='{orig_style}'>{orig_text}</span>"]
-            # Fila 2: Romaji fonético (Hepburn, para japonés u otros alfabetos no latinos)
+            # Escapar HTML para evitar que símbolos (<, >, &) en letras rompan RichText
+            rows = [f"<span style='{orig_style}'>{html_mod.escape(orig_text)}</span>"]
             if has_romaji:
-                rows.append(f"<span style='{rom_style}'>{rom_text}</span>")
-            # Fila 3: Traducción (al idioma configurado por el usuario, ej. Español)
+                rows.append(f"<span style='{rom_style}'>{html_mod.escape(rom_text)}</span>")
             if has_translation:
-                rows.append(f"<span style='{trans_style}'>{trans_text}</span>")
+                rows.append(f"<span style='{trans_style}'>{html_mod.escape(trans_text)}</span>")
             return "<br>".join(rows)
 
         self._sync_shadow_effect()
@@ -779,15 +777,13 @@ class LyricsDisplayWidget(QWidget):
             self.fetcher_thread = None
             try:
                 if not sip.isdeleted(old_fetcher):
-                    try:
-                        old_fetcher.lyrics_loaded.disconnect()
-                    except Exception:
-                        pass
-                    try:
-                        old_fetcher.lyrics_not_found.disconnect()
-                    except Exception:
-                        pass
+                    for sig in (old_fetcher.lyrics_loaded, old_fetcher.lyrics_not_found, old_fetcher.finished):
+                        try:
+                            sig.disconnect()
+                        except Exception:
+                            pass
                     if old_fetcher.isRunning():
+                        old_fetcher.requestInterruption()
                         self._retiring_fetchers.add(old_fetcher)
                         try:
                             old_fetcher.finished.connect(
@@ -814,20 +810,32 @@ class LyricsDisplayWidget(QWidget):
 
         self._show_message("♪ Buscando letras...")
 
-        self.fetcher_thread = LyricsFetcherThread(
+        fetcher = LyricsFetcherThread(
             track_meta=self.current_meta,
             force_reload=force_reload,
-            parent=self,
+            parent=None,
         )
-        self.fetcher_thread.lyrics_loaded.connect(self._on_lyrics_loaded)
-        self.fetcher_thread.lyrics_not_found.connect(self._on_lyrics_not_found)
-        self.fetcher_thread.finished.connect(self._on_fetcher_finished)
-        self.fetcher_thread.start()
+        self.fetcher_thread = fetcher
+        fetcher.lyrics_loaded.connect(self._on_lyrics_loaded)
+        fetcher.lyrics_not_found.connect(self._on_lyrics_not_found)
+        fetcher.finished.connect(lambda f=fetcher: self._on_fetcher_finished(f))
+        fetcher.start()
 
-    def _on_fetcher_finished(self) -> None:
-        self.fetcher_thread = None
+    def _on_fetcher_finished(self, fetcher: Optional[LyricsFetcherThread] = None) -> None:
+        if fetcher is None or self.fetcher_thread is fetcher:
+            self.fetcher_thread = None
+        if fetcher is not None:
+            self._retiring_fetchers.discard(fetcher)
+            try:
+                if not sip.isdeleted(fetcher):
+                    fetcher.deleteLater()
+            except Exception:
+                pass
 
     def _on_lyrics_loaded(self, raw_text: str, parsed_lines: list, is_synced: bool) -> None:
+        sender = self.sender()
+        if sender is not None and self.fetcher_thread is not None and sender is not self.fetcher_thread:
+            return
         self.original_lyrics_lines = list(parsed_lines)
         self.lyrics_lines = list(parsed_lines)
         self.is_synced = is_synced
@@ -843,6 +851,9 @@ class LyricsDisplayWidget(QWidget):
             self._start_translation(self.target_lang, self.translation_mode)
 
     def _on_lyrics_not_found(self) -> None:
+        sender = self.sender()
+        if sender is not None and self.fetcher_thread is not None and sender is not self.fetcher_thread:
+            return
         self._clear_layout()
         self._show_message("♪ Sin letras disponibles para esta pista")
 
@@ -1080,7 +1091,7 @@ class LyricsDisplayWidget(QWidget):
 
         # 2. Submenú de Idioma Destino
         lang_menu = menu.addMenu(f"🌐 Idioma: {SUPPORTED_LANGUAGES.get(self.target_lang, self.target_lang.upper())}")
-        lang_group = QActionGroup(self)
+        lang_group = QActionGroup(menu)
         for code, name in SUPPORTED_LANGUAGES.items():
             act_lang = lang_menu.addAction(f"{name} ({code})")
             act_lang.setCheckable(True)
@@ -1096,7 +1107,7 @@ class LyricsDisplayWidget(QWidget):
             "offline_only": "Solo Offline (Argos)",
         }
         mode_menu = menu.addMenu(f"⚙️ Modo: {mode_names.get(self.translation_mode, 'Auto')}")
-        mode_group = QActionGroup(self)
+        mode_group = QActionGroup(menu)
         for m_code, m_name in mode_names.items():
             act_mode = mode_menu.addAction(m_name)
             act_mode.setCheckable(True)
@@ -1105,7 +1116,10 @@ class LyricsDisplayWidget(QWidget):
             mode_group.addAction(act_mode)
 
         pos = self.btn_translate.mapToGlobal(QPoint(0, self.btn_translate.height() + 4))
-        menu.exec(pos)
+        try:
+            menu.exec(pos)
+        finally:
+            menu.deleteLater()
 
     def _toggle_translation(self, enabled: bool) -> None:
         self.is_showing_translation = enabled
@@ -1250,14 +1264,14 @@ class LyricsDisplayWidget(QWidget):
 
         self.lbl_translation_status.setText(f"⚠️ {error_msg}")
         self.lbl_translation_status.setVisible(True)
-        QTimer.singleShot(5000, lambda: self.lbl_translation_status.setVisible(False))
+        QTimer.singleShot(5000, lambda: self.lbl_translation_status.setVisible(False) if not sip.isdeleted(self.lbl_translation_status) else None)
 
     def _on_download_canceled(self) -> None:
         """Maneja la cancelación explícita por parte del usuario desde el QProgressDialog."""
         self._cleanup_translation_worker()
         self.lbl_translation_status.setText("⚠️ Descarga de modelo cancelada")
         self.lbl_translation_status.setVisible(True)
-        QTimer.singleShot(3500, lambda: self.lbl_translation_status.setVisible(False))
+        QTimer.singleShot(3500, lambda: self.lbl_translation_status.setVisible(False) if not sip.isdeleted(self.lbl_translation_status) else None)
 
     def _on_translation_progress(self, cur: int, tot: int, msg: str) -> None:
         self.lbl_translation_status.setText(f"📥 {msg} ({cur}%)" if tot > 0 else f"📥 {msg}")
@@ -1342,24 +1356,40 @@ class LyricsDisplayWidget(QWidget):
             except Exception:
                 pass
 
-        if self.fetcher_thread is not None:
+        def _stop_fetcher(f: LyricsFetcherThread) -> None:
             try:
-                if not sip.isdeleted(self.fetcher_thread) and self.fetcher_thread.isRunning():
-                    try:
-                        self.fetcher_thread.lyrics_loaded.disconnect()
-                    except Exception:
-                        pass
-                    try:
-                        self.fetcher_thread.lyrics_not_found.disconnect()
-                    except Exception:
-                        pass
-                    self.fetcher_thread.quit()
-                    self.fetcher_thread.wait(200)
+                if not sip.isdeleted(f):
+                    for sig in (f.lyrics_loaded, f.lyrics_not_found, f.finished):
+                        try:
+                            sig.disconnect()
+                        except Exception:
+                            pass
+                    if f.isRunning():
+                        f.requestInterruption()
+                        f.quit()
+                        f.wait(200)
+                    if not f.isRunning():
+                        f.deleteLater()
             except Exception:
                 pass
+
+        if self.fetcher_thread is not None:
+            _stop_fetcher(self.fetcher_thread)
             self.fetcher_thread = None
 
+        for rf in list(getattr(self, "_retiring_fetchers", set())):
+            _stop_fetcher(rf)
+        if hasattr(self, "_retiring_fetchers"):
+            self._retiring_fetchers.clear()
+
+        if hasattr(self, "kinetic_widget") and self.kinetic_widget is not None:
+            self.kinetic_widget.set_suspended(True)
+
         self._cleanup_translation_worker()
+
+    def set_suspended(self, suspended: bool) -> None:
+        if hasattr(self, "kinetic_widget") and self.kinetic_widget is not None:
+            self.kinetic_widget.set_suspended(suspended)
 
     def showEvent(self, event) -> None:
         super().showEvent(event)

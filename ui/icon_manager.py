@@ -7,7 +7,9 @@ y los asocia a QPushButtons o QActions.
 """
 
 import os
+import re
 import sys
+from collections import OrderedDict
 from typing import Dict, Optional, Tuple, Union
 
 from PyQt6.QtCore import QSize, Qt
@@ -57,12 +59,10 @@ ICON_FILE_MAP: Dict[str, str] = {
     "arriba": "arriba.png",
 }
 
+_MAX_TINTED_CACHE = 256
 _raw_cache: Dict[str, QPixmap] = {}
-_tinted_cache: Dict[Tuple[str, str, int], QIcon] = {}
-_pixmap_cache: Dict[Tuple[str, str, int], QPixmap] = {}
-
-
-import re
+_tinted_cache: "OrderedDict[Tuple[str, str, int], QIcon]" = OrderedDict()
+_pixmap_cache: "OrderedDict[Tuple[str, str, int], QPixmap]" = OrderedDict()
 
 
 def parse_color(color_val: Union[str, QColor]) -> QColor:
@@ -101,6 +101,7 @@ def get_tinted_pixmap(name: str, color: Union[str, QColor] = "#ffffff", size: in
     qc = parse_color(color)
     cache_key = (name, f"{qc.red()},{qc.green()},{qc.blue()},{qc.alpha()}", size)
     if cache_key in _pixmap_cache:
+        _pixmap_cache.move_to_end(cache_key)
         return _pixmap_cache[cache_key]
 
     path = get_icon_path(name)
@@ -131,6 +132,8 @@ def get_tinted_pixmap(name: str, color: Union[str, QColor] = "#ffffff", size: in
     p.drawPixmap(0, 0, scaled_pix)
     p.end()
 
+    if len(_pixmap_cache) >= _MAX_TINTED_CACHE:
+        _pixmap_cache.popitem(last=False)
     _pixmap_cache[cache_key] = tinted
     return tinted
 
@@ -140,6 +143,7 @@ def get_tinted_icon(name: str, color: Union[str, QColor] = "#ffffff", size: int 
     qc = parse_color(color)
     cache_key = (name, f"{qc.red()},{qc.green()},{qc.blue()},{qc.alpha()}", size)
     if cache_key in _tinted_cache:
+        _tinted_cache.move_to_end(cache_key)
         return _tinted_cache[cache_key]
 
     pix = get_tinted_pixmap(name, color=qc, size=size)
@@ -147,6 +151,8 @@ def get_tinted_icon(name: str, color: Union[str, QColor] = "#ffffff", size: int 
         return QIcon()
 
     icon = QIcon(pix)
+    if len(_tinted_cache) >= _MAX_TINTED_CACHE:
+        _tinted_cache.popitem(last=False)
     _tinted_cache[cache_key] = icon
     return icon
 

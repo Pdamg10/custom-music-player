@@ -2,7 +2,8 @@ import os
 import time
 import random
 from typing import Optional, Dict, Any, List
-from PyQt6.QtCore import Qt, pyqtSignal, QSize, QPoint, QPointF, QRect, QRectF, QTimer, QEvent, QObject, QModelIndex, QUrl
+from PyQt6 import sip
+from PyQt6.QtCore import Qt, pyqtSignal, pyqtSlot, QSize, QPoint, QPointF, QRect, QRectF, QTimer, QEvent, QObject, QModelIndex, QUrl
 from PyQt6.QtMultimedia import QMediaPlayer, QVideoSink
 from PyQt6.QtGui import (
     QFont, QFontMetrics, QPixmap, QColor, QPainter, QPainterPath, QPen, QBrush,
@@ -99,6 +100,8 @@ def _get_placeholder_pixmap(width: int = 140, height: int = 140, is_playing: boo
         p.drawPixmap(ix, iy, music_icon)
     p.end()
 
+    if len(_PLACEHOLDER_CACHE) >= 32:
+        _PLACEHOLDER_CACHE.pop(next(iter(_PLACEHOLDER_CACHE)))
     _PLACEHOLDER_CACHE[key] = pm
     return pm
 
@@ -176,8 +179,11 @@ class ExpandedArtworkDisplayWidget(QWidget):
       - 'vinyl': Tocadiscos de Vinilo Clásico Hi-Fi con brazo dinámico y plato giratorio.
       - 'card_glow': Carátula Flotante con Halo Neón y ecualizador horizontal inferior.
     """
+    _video_proxy_ready = pyqtSignal(str, str)  # (expected_art_path, proxy_path)
+
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
+        self._video_proxy_ready.connect(self._apply_video_proxy, Qt.ConnectionType.QueuedConnection)
         self.album_art: Optional[QPixmap] = None
         self.accent_color: str = "#ff1744"
         self.gradient_colors: List[str] = ["#ff1744", "#00e5ff", "#e040fb"]
@@ -362,6 +368,16 @@ class ExpandedArtworkDisplayWidget(QWidget):
             except Exception:
                 pass
             self._gif_movie = None
+        if hasattr(self, '_video_sink') and self._video_sink:
+            try:
+                self._video_sink.videoFrameChanged.disconnect()
+            except Exception:
+                pass
+            try:
+                self._video_sink.deleteLater()
+            except Exception:
+                pass
+            self._video_sink = None
         if hasattr(self, '_video_player') and self._video_player:
             try:
                 self._video_player.stop()
@@ -369,7 +385,18 @@ class ExpandedArtworkDisplayWidget(QWidget):
             except Exception:
                 pass
             self._video_player = None
-            self._video_sink = None
+
+    @pyqtSlot(str, str)
+    def _apply_video_proxy(self, expected_art: str, proxy_p: str) -> None:
+        if sip.isdeleted(self) or getattr(self, '_current_art_path', '') != expected_art:
+            return
+        if hasattr(self, '_video_player') and self._video_player:
+            curr_pos = self._video_player.position()
+            self._video_player.setSource(QUrl.fromLocalFile(proxy_p))
+            self._video_player.setPosition(curr_pos)
+            always_p = getattr(self, 'always_play', False)
+            if not getattr(self, '_suspended', False) and self.isVisible() and (self.is_playing or always_p):
+                self._video_player.play()
 
     def set_album_art(self, pixmap: Optional[QPixmap], art_path: str = "") -> None:
         self._current_art_path = art_path
@@ -408,17 +435,12 @@ class ExpandedArtworkDisplayWidget(QWidget):
             try:
                 from ui.image_cache import get_video_playback_source
 
-                def _on_expanded_proxy_ready(proxy_p: str):
-                    from PyQt6.QtCore import QTimer
-                    def _switch():
-                        if hasattr(self, '_video_player') and self._video_player:
-                            curr_pos = self._video_player.position()
-                            self._video_player.setSource(QUrl.fromLocalFile(proxy_p))
-                            self._video_player.setPosition(curr_pos)
-                            always_p = getattr(self, 'always_play', False)
-                            if self.is_playing or always_p:
-                                self._video_player.play()
-                    QTimer.singleShot(0, _switch)
+                def _on_expanded_proxy_ready(proxy_p: str, expected: str = art_path):
+                    if not sip.isdeleted(self):
+                        try:
+                            self._video_proxy_ready.emit(expected, proxy_p)
+                        except RuntimeError:
+                            pass
 
                 play_src = get_video_playback_source(art_path, on_ready_callback=_on_expanded_proxy_ready)
                 self._video_player = QMediaPlayer(self)
@@ -428,7 +450,7 @@ class ExpandedArtworkDisplayWidget(QWidget):
                 self._video_player.setLoops(QMediaPlayer.Loops.Infinite)
                 self._video_player.setSource(QUrl.fromLocalFile(play_src))
                 self._last_video_frame_time = 0.0
-                if self.is_playing or always_play:
+                if not getattr(self, '_suspended', False) and self.isVisible() and (self.is_playing or always_play):
                     self._video_player.play()
             except Exception as e:
                 print(f"[ExpandedArtworkDisplayWidget] Error cargando video: {e}")
@@ -1261,6 +1283,7 @@ class SongCardWidget(QFrame):
             """)
 
         layout = QVBoxLayout(self)
+        self.is_playing = bool(is_playing)
         layout.setContentsMargins(10, 10, 10, 12)
         layout.setSpacing(8)
 
@@ -1355,6 +1378,15 @@ class QueueTrackDelegate(QStyledItemDelegate):
     def __init__(self, accent_color: str = "#ff1744", parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
         self.accent_color = accent_color
+        self._font_dur = QFont("Sans Serif", 9)
+        self._fm_dur = QFontMetrics(self._font_dur)
+        self._font_play = QFont("Sans Serif", 10, QFont.Weight.Bold)
+        self._font_title_bold = QFont("Sans Serif", 9, QFont.Weight.Bold)
+        self._fm_title_bold = QFontMetrics(self._font_title_bold)
+        self._font_title_norm = QFont("Sans Serif", 9, QFont.Weight.Normal)
+        self._fm_title_norm = QFontMetrics(self._font_title_norm)
+        self._font_artist = QFont("Sans Serif", 8)
+        self._fm_artist = QFontMetrics(self._font_artist)
 
     def set_accent_color(self, hex_color: str) -> None:
         self.accent_color = hex_color
@@ -1401,16 +1433,15 @@ class QueueTrackDelegate(QStyledItemDelegate):
         right_margin = bg_rect.right() - 12
         dur_str = index.data(Qt.ItemDataRole.UserRole + 2) or ""
         if dur_str:
-            painter.setFont(QFont("Sans Serif", 9))
+            painter.setFont(self._font_dur)
             painter.setPen(QColor(255, 255, 255, 140))
-            metrics = QFontMetrics(painter.font())
-            dur_width = metrics.horizontalAdvance(dur_str)
+            dur_width = self._fm_dur.horizontalAdvance(dur_str)
             dur_rect = QRect(right_margin - dur_width, bg_rect.top(), dur_width, bg_rect.height())
             painter.drawText(dur_rect, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight, dur_str)
             right_margin -= (dur_width + 10)
 
         if is_playing:
-            painter.setFont(QFont("Sans Serif", 10, QFont.Weight.Bold))
+            painter.setFont(self._font_play)
             painter.setPen(QColor(clean_accent))
             play_rect = QRect(right_margin - 14, bg_rect.top(), 14, bg_rect.height())
             painter.drawText(play_rect, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignCenter, "▶")
@@ -1422,16 +1453,16 @@ class QueueTrackDelegate(QStyledItemDelegate):
         title_str = index.data(Qt.ItemDataRole.DisplayRole) or "Sin título"
         artist_str = index.data(Qt.ItemDataRole.UserRole + 1) or "Artista desconocido"
 
-        painter.setFont(QFont("Sans Serif", 9, QFont.Weight.Bold if (is_playing or is_selected) else QFont.Weight.Normal))
+        use_bold = is_playing or is_selected
+        painter.setFont(self._font_title_bold if use_bold else self._font_title_norm)
         painter.setPen(QColor(clean_accent) if is_playing else QColor("#ffffff"))
-        title_metrics = QFontMetrics(painter.font())
+        title_metrics = self._fm_title_bold if use_bold else self._fm_title_norm
         elided_title = title_metrics.elidedText(title_str, Qt.TextElideMode.ElideRight, text_width)
         painter.drawText(text_left, bg_rect.top() + 18, elided_title)
 
-        painter.setFont(QFont("Sans Serif", 8))
+        painter.setFont(self._font_artist)
         painter.setPen(QColor(255, 255, 255, 160))
-        artist_metrics = QFontMetrics(painter.font())
-        elided_artist = artist_metrics.elidedText(artist_str, Qt.TextElideMode.ElideRight, text_width)
+        elided_artist = self._fm_artist.elidedText(artist_str, Qt.TextElideMode.ElideRight, text_width)
         painter.drawText(text_left, bg_rect.top() + 34, elided_artist)
 
         painter.restore()
@@ -1903,6 +1934,7 @@ class ExpandedPageView(QWidget):
         self.custom_inner_image: str = ""
         self.playlist: List[Dict[str, Any]] = []
         self._raw_playlist: List[Dict[str, Any]] = []
+        self.current_metadata: Dict[str, Any] = {}
         self.library_sort_order: str = "recent"
         self.library_view_mode: str = "grid"
         self.current_index: int = -1
@@ -1925,6 +1957,11 @@ class ExpandedPageView(QWidget):
         self._lyrics_debounce_timer.setSingleShot(True)
         self._lyrics_debounce_timer.setInterval(150)
         self._lyrics_debounce_timer.timeout.connect(self._flush_pending_lyrics)
+        self._pending_lib_search_query: str = ""
+        self._lib_search_timer = QTimer(self)
+        self._lib_search_timer.setSingleShot(True)
+        self._lib_search_timer.setInterval(90)
+        self._lib_search_timer.timeout.connect(self._execute_lib_search)
 
         if self.config and hasattr(self.config, 'get'):
             self.library_sort_order = self.config.get("library_sort_order", "recent")
@@ -3270,28 +3307,31 @@ class ExpandedPageView(QWidget):
 
     def _create_new_playlist(self) -> None:
         dlg = CreatePlaylistDialog(accent_color=self.accent_color, parent=self.window())
-        if dlg.exec() == QDialog.DialogCode.Accepted or getattr(dlg, "result", lambda: 0)() == 1:
-            list_name = dlg.get_playlist_name()
-            if not list_name:
-                return
-            from database_manager import get_database_manager
-            db = get_database_manager()
-            pl_id = db.create_playlist(list_name)
-            if pl_id:
-                self._on_playlists_data_changed()
-                self._on_playlist_id_clicked(pl_id, list_name)
-            else:
-                QMessageBox.warning(
-                    self,
-                    "Nombre duplicado",
-                    f"Ya existe una lista llamada '{list_name}'. Elegí otro nombre."
-                )
+        try:
+            if dlg.exec() == QDialog.DialogCode.Accepted or getattr(dlg, "result", lambda: 0)() == 1:
+                list_name = dlg.get_playlist_name()
+                if not list_name:
+                    return
+                from database_manager import get_database_manager
+                db = get_database_manager()
+                pl_id = db.create_playlist(list_name)
+                if pl_id:
+                    self._on_playlists_data_changed()
+                    self._on_playlist_id_clicked(pl_id, list_name)
+                else:
+                    QMessageBox.warning(
+                        self,
+                        "Nombre duplicado",
+                        f"Ya existe una lista llamada '{list_name}'. Elegí otro nombre."
+                    )
+        finally:
+            dlg.deleteLater()
 
     def _on_np_add_playlist_clicked(self) -> None:
         from database_manager import get_database_manager
         db = get_database_manager()
 
-        meta = self.current_metadata or (getattr(self.audio_engine, "current_metadata", None) if hasattr(self, "audio_engine") else None)
+        meta = getattr(self, "current_metadata", None) or (getattr(self.audio_engine, "current_metadata", None) if hasattr(self, "audio_engine") else None)
         track_path = ""
         if meta and isinstance(meta, dict):
             track_path = (meta.get("file_path") or meta.get("path") or "").strip()
@@ -3330,30 +3370,36 @@ class ExpandedPageView(QWidget):
             pl_actions[act] = pl['id']
 
         pos = self.np_btn_add_playlist.mapToGlobal(QPoint(0, self.np_btn_add_playlist.height() + 4))
-        action = menu.exec(pos)
+        try:
+            action = menu.exec(pos)
+        finally:
+            menu.deleteLater()
         if not action:
             return
 
         if action == act_new:
             dlg = CreatePlaylistDialog(accent_color=self.accent_color, parent=self.window())
-            if dlg.exec() == QDialog.DialogCode.Accepted or getattr(dlg, "result", lambda: 0)() == 1:
-                clean_n = dlg.get_playlist_name()
-                if not clean_n:
-                    return
-                pl_id = db.create_playlist(clean_n)
-                if pl_id:
-                    if meta and track_path:
-                        meta_to_add = dict(meta)
-                        if "file_path" not in meta_to_add:
-                            meta_to_add["file_path"] = track_path
-                        db.add_track_to_playlist(pl_id, meta_to_add)
-                    self._on_playlists_data_changed()
-                else:
-                    QMessageBox.warning(
-                        self,
-                        "Nombre duplicado",
-                        f"Ya existe una lista llamada '{clean_n}'. Elegí otro nombre."
-                    )
+            try:
+                if dlg.exec() == QDialog.DialogCode.Accepted or getattr(dlg, "result", lambda: 0)() == 1:
+                    clean_n = dlg.get_playlist_name()
+                    if not clean_n:
+                        return
+                    pl_id = db.create_playlist(clean_n)
+                    if pl_id:
+                        if meta and track_path:
+                            meta_to_add = dict(meta)
+                            if "file_path" not in meta_to_add:
+                                meta_to_add["file_path"] = track_path
+                            db.add_track_to_playlist(pl_id, meta_to_add)
+                        self._on_playlists_data_changed()
+                    else:
+                        QMessageBox.warning(
+                            self,
+                            "Nombre duplicado",
+                            f"Ya existe una lista llamada '{clean_n}'. Elegí otro nombre."
+                        )
+            finally:
+                dlg.deleteLater()
         elif action in pl_actions:
             pl_id = pl_actions[action]
             if meta and track_path:
@@ -3387,7 +3433,10 @@ class ExpandedPageView(QWidget):
             parent=self.window(),
         )
         dlg.play_requested.connect(self._on_queue_dialog_play_requested)
-        dlg.exec()
+        try:
+            dlg.exec()
+        finally:
+            dlg.deleteLater()
 
     def _on_queue_dialog_play_requested(self, index: int) -> None:
         if hasattr(self, "audio_engine") and hasattr(self.audio_engine, "play_index"):
@@ -3740,7 +3789,7 @@ class ExpandedPageView(QWidget):
                     border: 3px solid {clean_accent};
                 }}
             """)
-            QTimer.singleShot(1800, lambda w=target_widget, s=orig_sheet: w.setStyleSheet(s) if w else None)
+            QTimer.singleShot(1800, lambda w=target_widget, s=orig_sheet: w.setStyleSheet(s) if not sip.isdeleted(w) else None)
 
     def _apply_sort_combo_style(self) -> None:
         if not hasattr(self, 'combo_sort') or not self.combo_sort:
@@ -3978,11 +4027,14 @@ class ExpandedPageView(QWidget):
             self._rebuilding = False
 
         if saved_scroll > 0 and vbar:
-            QTimer.singleShot(0, lambda: vbar.setValue(saved_scroll))
-            QTimer.singleShot(60, lambda: vbar.setValue(saved_scroll))
+            QTimer.singleShot(0, lambda vb=vbar, pos=saved_scroll: vb.setValue(pos) if not sip.isdeleted(vb) else None)
+            QTimer.singleShot(60, lambda vb=vbar, pos=saved_scroll: vb.setValue(pos) if not sip.isdeleted(vb) else None)
 
     def _rebuild_queue_list_widget(self, playlist: List[Dict[str, Any]], current_index: int) -> None:
         if not hasattr(self, 'queue_list_widget') or not self.queue_list_widget:
+            return
+        # Si queue_list_widget no está montado/visible en el layout, omitir reconstrucción costosa O(N)
+        if not self.queue_list_widget.isVisible():
             return
         self.queue_list_widget.setUpdatesEnabled(False)
         try:
@@ -4317,9 +4369,11 @@ class ExpandedPageView(QWidget):
                 set_button_icon(self.np_btn_mute, icon_name, "#ffffff", 18)
 
     def set_suspended(self, suspended: bool) -> None:
-        """Suspende o reanuda animaciones, video, GIFs y marquesinas de la vista expandida."""
+        """Suspende o reanuda animaciones, video, GIFs, letras animadas y marquesinas de la vista expandida."""
         if hasattr(self, 'artwork_ekg_widget') and self.artwork_ekg_widget:
             self.artwork_ekg_widget.set_suspended(suspended)
+        if hasattr(self, 'lyrics_display_widget') and self.lyrics_display_widget and hasattr(self.lyrics_display_widget, 'set_suspended'):
+            self.lyrics_display_widget.set_suspended(suspended)
         for lbl_name in ('np_song_title', 'np_song_artist'):
             lbl = getattr(self, lbl_name, None)
             if lbl and hasattr(lbl, 'set_suspended'):
@@ -4465,10 +4519,13 @@ class ExpandedPageView(QWidget):
             self.np_btn_shuffle.setToolTip("Modo Aleatorio: Desactivado")
 
     def _on_lib_search_text_changed(self, query: str) -> None:
-        q = query.strip().lower()
+        self._pending_lib_search_query = query
         if hasattr(self, 'btn_lib_search_clear'):
-            self.btn_lib_search_clear.setVisible(bool(q))
+            self.btn_lib_search_clear.setVisible(bool(query.strip()))
+        self._lib_search_timer.start()
 
+    def _execute_lib_search(self) -> None:
+        q = (self._pending_lib_search_query or "").strip().lower()
         if not q:
             total_songs = len(self.playlist)
             self.lbl_songs_title.setText(f"📚 Todas tus canciones ({total_songs})")

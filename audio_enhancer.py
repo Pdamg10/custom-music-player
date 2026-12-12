@@ -271,10 +271,6 @@ class AudioOutputMonitor(QObject):
     def _on_outputs_changed(self) -> None:
         self._refresh_device(emit_signal=True)
 
-    def poll_current_device(self) -> Tuple[str, str]:
-        self._refresh_device(emit_signal=True)
-        return self.device_type, self.device_name
-
 
 # ---------------------------------------------------------------------------
 # 3. Cadena DSP adaptativa automática (sin ecualizador manual)
@@ -351,14 +347,11 @@ def build_mpv_af_chain(
 # 4. Wrapper ligero de libmpv vía ctypes (0 dependencias pip)
 # ---------------------------------------------------------------------------
 
-_MPV_EVENT_NONE = 0
 _MPV_EVENT_SHUTDOWN = 1
-_MPV_EVENT_START_FILE = 6
 _MPV_EVENT_END_FILE = 7
 _MPV_EVENT_FILE_LOADED = 8
 _MPV_END_FILE_REASON_EOF = 0
 _MPV_END_FILE_REASON_STOP = 2
-_MPV_END_FILE_REASON_QUIT = 3
 _MPV_END_FILE_REASON_ERROR = 4
 _MPV_FORMAT_DOUBLE = 5
 
@@ -452,7 +445,6 @@ class MpvAudioBackend(QObject):
 
         self._lock = threading.RLock()
         self._closed = False
-        self._source_url = QUrl()
         self._source_str = ""
         self._playback_state = QMediaPlayer.PlaybackState.StoppedState
         self._media_status = QMediaPlayer.MediaStatus.NoMedia
@@ -460,8 +452,6 @@ class MpvAudioBackend(QObject):
         self._duration_ms: int = 0
         self._volume_norm: float = 1.0
         self._current_af: str = ""
-        self._pending_load_play: bool = False
-        self._has_loaded_file: bool = False
         self.audio_output_shim = MpvAudioOutputShim(self)
 
         # Opciones de mínimo consumo de CPU/RAM (solo audio)
@@ -568,40 +558,46 @@ class MpvAudioBackend(QObject):
                 self._current_af = ""
 
     def setSource(self, url: QUrl) -> None:
-        self._source_url = url
         if not url or url.isEmpty():
-            self._source_str = ""
-            self._has_loaded_file = False
+            with self._lock:
+                self._source_str = ""
+                self._position_ms = 0
+                self._duration_ms = 0
             self._run_cmd("stop")
             self._set_media_status(QMediaPlayer.MediaStatus.NoMedia)
             self._set_playback_state(QMediaPlayer.PlaybackState.StoppedState)
             return
 
         src = url.toLocalFile() if url.isLocalFile() else url.toString()
-        self._source_str = src
-        self._position_ms = 0
-        self._duration_ms = 0
-        self._has_loaded_file = False
+        with self._lock:
+            self._source_str = src
+            self._position_ms = 0
+            self._duration_ms = 0
         # Cargar en pausa por defecto (idéntico a QMediaPlayer.setSource)
         self._set_prop("pause", "yes")
         self._run_cmd("loadfile", src, "replace")
         self._set_media_status(QMediaPlayer.MediaStatus.LoadingMedia)
 
     def play(self) -> None:
-        if not self._source_str:
+        with self._lock:
+            src = self._source_str
+            status = self._media_status
+        if not src:
             return
-        if self._media_status in (QMediaPlayer.MediaStatus.EndOfMedia, QMediaPlayer.MediaStatus.NoMedia):
-            self._position_ms = 0
+        if status in (QMediaPlayer.MediaStatus.EndOfMedia, QMediaPlayer.MediaStatus.NoMedia):
+            with self._lock:
+                self._position_ms = 0
             self._set_prop("pause", "no")
-            self._run_cmd("loadfile", self._source_str, "replace")
+            self._run_cmd("loadfile", src, "replace")
         else:
             self._set_prop("pause", "no")
         self._set_playback_state(QMediaPlayer.PlaybackState.PlayingState)
-        if self._ctx:
-            try:
-                self._lib.mpv_wakeup(self._ctx)
-            except Exception:
-                pass
+        with self._lock:
+            if self._ctx and not self._closed:
+                try:
+                    self._lib.mpv_wakeup(self._ctx)
+                except Exception:
+                    pass
 
     def pause(self) -> None:
         self._set_prop("pause", "yes")
@@ -632,24 +628,35 @@ class MpvAudioBackend(QObject):
         return self._media_status
 
     def _set_playback_state(self, state: QMediaPlayer.PlaybackState) -> None:
-        if self._playback_state != state:
-            self._playback_state = state
+        emit = False
+        with self._lock:
+            if self._playback_state != state:
+                self._playback_state = state
+                emit = True
+        if emit:
             self.playbackStateChanged.emit(state)
 
     def _set_media_status(self, status: QMediaPlayer.MediaStatus) -> None:
-        if self._media_status != status:
-            self._media_status = status
+        emit = False
+        with self._lock:
+            if self._media_status != status:
+                self._media_status = status
+                emit = True
+        if emit:
             self.mediaStatusChanged.emit(status)
 
     def _event_loop(self) -> None:
         last_pos_poll = 0.0
-        while not self._closed:
-            ctx = self._ctx
-            if not ctx:
-                break
-            is_playing = (self._playback_state == QMediaPlayer.PlaybackState.PlayingState)
+        while True:
+            with self._lock:
+                if self._closed or not self._ctx:
+                    break
+                ctx = self._ctx
+                is_playing = (self._playback_state == QMediaPlayer.PlaybackState.PlayingState)
             wait_sec = 0.12 if is_playing else 0.45
             ev_ptr = self._lib.mpv_wait_event(ctx, wait_sec)
+            if self._closed:
+                break
             if not ev_ptr:
                 continue
             ev = ev_ptr.contents
@@ -658,12 +665,12 @@ class MpvAudioBackend(QObject):
             if ev_id == _MPV_EVENT_SHUTDOWN:
                 break
             elif ev_id == _MPV_EVENT_FILE_LOADED:
-                self._has_loaded_file = True
                 self._set_media_status(QMediaPlayer.MediaStatus.LoadedMedia)
                 dur_s = self._get_double("duration")
                 if dur_s is not None and dur_s > 0:
                     dur_ms = int(dur_s * 1000)
-                    self._duration_ms = dur_ms
+                    with self._lock:
+                        self._duration_ms = dur_ms
                     self.durationChanged.emit(dur_ms)
             elif ev_id == _MPV_EVENT_END_FILE:
                 reason = _MPV_END_FILE_REASON_STOP
@@ -675,9 +682,11 @@ class MpvAudioBackend(QObject):
                 if reason == _MPV_END_FILE_REASON_EOF:
                     self._set_media_status(QMediaPlayer.MediaStatus.EndOfMedia)
                 elif reason == _MPV_END_FILE_REASON_ERROR:
+                    with self._lock:
+                        src_snapshot = self._source_str
                     self.errorOccurred.emit(
                         QMediaPlayer.Error.ResourceError,
-                        f"libmpv error ({err_code}) reproduciendo {self._source_str}",
+                        f"libmpv error ({err_code}) reproduciendo {src_snapshot}",
                     )
 
             now = time.monotonic()
@@ -686,14 +695,21 @@ class MpvAudioBackend(QObject):
                 pos_s = self._get_double("time-pos")
                 if pos_s is not None and pos_s >= 0:
                     pos_ms = int(pos_s * 1000)
-                    if pos_ms != self._position_ms:
-                        self._position_ms = pos_ms
+                    pos_changed = False
+                    with self._lock:
+                        if pos_ms != self._position_ms:
+                            self._position_ms = pos_ms
+                            pos_changed = True
+                    if pos_changed:
                         self.positionChanged.emit(pos_ms)
-                if self._duration_ms <= 0:
+                with self._lock:
+                    need_dur = self._duration_ms <= 0
+                if need_dur:
                     dur_s = self._get_double("duration")
                     if dur_s is not None and dur_s > 0:
                         dur_ms = int(dur_s * 1000)
-                        self._duration_ms = dur_ms
+                        with self._lock:
+                            self._duration_ms = dur_ms
                         self.durationChanged.emit(dur_ms)
 
     def shutdown(self) -> None:
@@ -705,12 +721,19 @@ class MpvAudioBackend(QObject):
             self._ctx = None
         if ctx:
             try:
+                cmd = (ctypes.c_char_p * 2)(b"quit", None)
+                self._lib.mpv_command(ctx, cmd)
+            except Exception:
+                pass
+            try:
                 self._lib.mpv_wakeup(ctx)
             except Exception:
                 pass
             if self._event_thread.is_alive() and threading.current_thread() is not self._event_thread:
-                self._event_thread.join(timeout=1.0)
-            try:
-                self._lib.mpv_terminate_destroy(ctx)
-            except Exception:
-                pass
+                self._event_thread.join(timeout=2.0)
+            # Solo destruir ctx en C si el hilo de eventos ya terminó (evita use-after-free/segfault)
+            if not self._event_thread.is_alive():
+                try:
+                    self._lib.mpv_terminate_destroy(ctx)
+                except Exception:
+                    pass

@@ -1,6 +1,7 @@
 import os
 from copy import deepcopy
 from typing import List, Optional, Dict, Any
+from PyQt6 import sip
 from PyQt6.QtCore import Qt, pyqtSignal, QRectF, QStandardPaths, QTimer
 from PyQt6.QtGui import QColor, QLinearGradient, QPainter, QBrush, QPen, QFont
 from PyQt6.QtWidgets import (
@@ -36,7 +37,7 @@ class GradientPreviewWidget(QWidget):
         w, h = float(rect.width()), float(rect.height())
 
         # Fondo del recuadro de previsualización (Gris oscuro cristal)
-        p.setPen(QPen(QColor("rgba(255, 255, 255, 0.15)"), 1.2))
+        p.setPen(QPen(QColor(255, 255, 255, 38), 1.2))
         p.setBrush(QBrush(QColor("#0e101a")))
         p.drawRoundedRect(QRectF(1, 1, w - 2, h - 2), 12.0, 12.0)
 
@@ -614,6 +615,7 @@ class PersonalizationDialog(QDialog):
 
         self.radio_src_gradient.toggled.connect(self._on_btn_source_changed)
         self.radio_src_wallpaper.toggled.connect(self._on_btn_source_changed)
+        self.radio_src_custom.toggled.connect(self._on_btn_source_changed)
         sec_btn_layout.addWidget(self.radio_src_gradient)
         sec_btn_layout.addWidget(self.radio_src_wallpaper)
         sec_btn_layout.addWidget(self.radio_src_custom)
@@ -821,16 +823,16 @@ class PersonalizationDialog(QDialog):
         lbl_font_title.setStyleSheet("color: #00e5ff; border: none;")
         font_header_layout.addWidget(lbl_font_title)
 
-        lbl_font_badge = QLabel(self.mode_label, self.sec_font_box)
-        lbl_font_badge.setFont(QFont("Sans Serif", 8, QFont.Weight.Bold))
-        lbl_font_badge.setStyleSheet("color: rgba(255, 255, 255, 0.85); background: rgba(0, 229, 255, 0.15); border: 1px solid #00e5ff; border-radius: 8px; padding: 2px 8px;")
-        font_header_layout.addWidget(lbl_font_badge)
+        self.lbl_font_badge = QLabel(self.mode_label, self.sec_font_box)
+        self.lbl_font_badge.setFont(QFont("Sans Serif", 8, QFont.Weight.Bold))
+        self.lbl_font_badge.setStyleSheet("color: rgba(255, 255, 255, 0.85); background: rgba(0, 229, 255, 0.15); border: 1px solid #00e5ff; border-radius: 8px; padding: 2px 8px;")
+        font_header_layout.addWidget(self.lbl_font_badge)
         font_header_layout.addStretch(1)
         sec_font_layout.addLayout(font_header_layout)
 
-        lbl_font_desc = QLabel(f"Personaliza la tipografía de todos los textos, títulos y letras para {self.mode_label}:", self.sec_font_box)
-        lbl_font_desc.setStyleSheet("color: #a0aec0; font-size: 11px; border: none;")
-        sec_font_layout.addWidget(lbl_font_desc)
+        self.lbl_font_desc = QLabel(f"Personaliza la tipografía de todos los textos, títulos y letras para {self.mode_label}:", self.sec_font_box)
+        self.lbl_font_desc.setStyleSheet("color: #a0aec0; font-size: 11px; border: none;")
+        sec_font_layout.addWidget(self.lbl_font_desc)
 
         # Fila de selección y carga de fuente
         font_select_row = QHBoxLayout()
@@ -864,7 +866,7 @@ class PersonalizationDialog(QDialog):
 
         self.combo_font.currentTextChanged.connect(self._on_font_family_changed)
         if need_deferred_font_scan:
-            QTimer.singleShot(20, self._populate_discovered_fonts)
+            QTimer.singleShot(20, lambda: self._populate_discovered_fonts() if not sip.isdeleted(self) else None)
         font_select_row.addWidget(self.combo_font, stretch=1)
 
         btn_browse_font = QPushButton("📁 Cargar (.ttf / .otf / .zip)...", self.sec_font_box)
@@ -1302,12 +1304,14 @@ class PersonalizationDialog(QDialog):
                 btn_p = self.btn_palette_layout.itemAt(idx).widget()
                 if isinstance(btn_p, QPushButton):
                     btn_p.setStyleSheet(style)
+                    btn_p.setProperty("swatch_hex", hex_c)
             else:
                 btn = QPushButton(self.btn_palette_container)
                 btn.setFixedSize(38, 38)
                 btn.setCursor(Qt.CursorShape.PointingHandCursor)
                 btn.setStyleSheet(style)
-                btn.clicked.connect(lambda checked, c=hex_c: self._select_button_color(c))
+                btn.setProperty("swatch_hex", hex_c)
+                btn.clicked.connect(lambda checked=False, b=btn: self._select_button_color(str(b.property("swatch_hex") or "#ff1744")))
                 self.btn_palette_layout.addWidget(btn)
 
     def _select_button_color(self, hex_color: str) -> None:
@@ -1797,7 +1801,7 @@ class PersonalizationDialog(QDialog):
                     """)
                 else:
                     btn.setStyleSheet("""
-                        QPushButton {{
+                        QPushButton {
                             background-color: rgba(255, 255, 255, 0.08);
                             color: rgba(255, 255, 255, 0.70);
                             border: 1px solid rgba(255, 255, 255, 0.15);
@@ -1805,12 +1809,12 @@ class PersonalizationDialog(QDialog):
                             font-weight: bold;
                             font-size: 12px;
                             padding: 4px 12px;
-                        }}
-                        QPushButton:hover {{
+                        }
+                        QPushButton:hover {
                             background-color: rgba(255, 255, 255, 0.18);
                             color: #ffffff;
                             border: 1px solid rgba(255, 255, 255, 0.35);
-                        }}
+                        }
                     """)
 
     def _collect_current_ui_state(self) -> dict:

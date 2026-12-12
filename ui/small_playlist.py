@@ -35,6 +35,21 @@ class SmallPlaylistDelegate(QStyledItemDelegate):
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
+        self._font_dur = QFont("Sans Serif", 8)
+        self._fm_dur = QFontMetrics(self._font_dur)
+        self._font_play = QFont("Sans Serif", 9)
+        self._font_title_sel = QFont("Sans Serif", 9, QFont.Weight.Bold)
+        self._fm_title_sel = QFontMetrics(self._font_title_sel)
+        self._font_title_norm = QFont("Sans Serif", 9, QFont.Weight.Normal)
+        self._fm_title_norm = QFontMetrics(self._font_title_norm)
+        self._font_artist = QFont("Sans Serif", 8)
+        self._fm_artist = QFontMetrics(self._font_artist)
+        self._pen_sel = QPen(QColor(255, 255, 255, 60), 1)
+        self._brush_sel = QColor(255, 255, 255, 45)
+        self._pen_hov = QPen(QColor(255, 255, 255, 30), 1)
+        self._brush_hov = QColor(255, 255, 255, 25)
+        self._pen_norm = QPen(QColor(255, 255, 255, 18), 1)
+        self._brush_norm = QColor(10, 10, 18, 80)
 
     def sizeHint(self, option: QStyleOptionViewItem, index: QModelIndex) -> QSize:
         return QSize(option.rect.width(), 46)
@@ -50,14 +65,14 @@ class SmallPlaylistDelegate(QStyledItemDelegate):
 
         bg_rect = rect.adjusted(1, 2, -1, -2)
         if is_selected:
-            painter.setPen(QPen(QColor(255, 255, 255, 60), 1))
-            painter.setBrush(QColor(255, 255, 255, 45))
+            painter.setPen(self._pen_sel)
+            painter.setBrush(self._brush_sel)
         elif is_hovered:
-            painter.setPen(QPen(QColor(255, 255, 255, 30), 1))
-            painter.setBrush(QColor(255, 255, 255, 25))
+            painter.setPen(self._pen_hov)
+            painter.setBrush(self._brush_hov)
         else:
-            painter.setPen(QPen(QColor(255, 255, 255, 18), 1))
-            painter.setBrush(QColor(10, 10, 18, 80))
+            painter.setPen(self._pen_norm)
+            painter.setBrush(self._brush_norm)
         painter.drawRoundedRect(bg_rect, 10, 10)
 
         art_rect = QRect(bg_rect.left() + 6, bg_rect.top() + (bg_rect.height() - 34) // 2, 34, 34)
@@ -68,16 +83,15 @@ class SmallPlaylistDelegate(QStyledItemDelegate):
         right_margin = bg_rect.right() - 8
         dur_str = index.data(Qt.ItemDataRole.UserRole + 2) or ""
         if dur_str:
-            painter.setFont(QFont("Sans Serif", 8))
+            painter.setFont(self._font_dur)
             painter.setPen(QColor(255, 255, 255, 130))
-            metrics = QFontMetrics(painter.font())
-            dur_width = metrics.horizontalAdvance(dur_str)
+            dur_width = self._fm_dur.horizontalAdvance(dur_str)
             dur_rect = QRect(right_margin - dur_width, bg_rect.top(), dur_width, bg_rect.height())
             painter.drawText(dur_rect, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight, dur_str)
             right_margin -= (dur_width + 8)
 
         if is_selected:
-            painter.setFont(QFont("Sans Serif", 9))
+            painter.setFont(self._font_play)
             painter.setPen(QColor(255, 255, 255, 230))
             play_rect = QRect(right_margin - 12, bg_rect.top(), 12, bg_rect.height())
             painter.drawText(play_rect, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignCenter, "▶")
@@ -89,16 +103,15 @@ class SmallPlaylistDelegate(QStyledItemDelegate):
         title_str = index.data(Qt.ItemDataRole.DisplayRole) or "Sin título"
         artist_str = index.data(Qt.ItemDataRole.UserRole + 1) or "Artista desconocido"
 
-        painter.setFont(QFont("Sans Serif", 9, QFont.Weight.Bold if is_selected else QFont.Weight.Normal))
+        painter.setFont(self._font_title_sel if is_selected else self._font_title_norm)
         painter.setPen(QColor("#ffffff") if is_selected else QColor(255, 255, 255, 230))
-        title_metrics = QFontMetrics(painter.font())
+        title_metrics = self._fm_title_sel if is_selected else self._fm_title_norm
         elided_title = title_metrics.elidedText(title_str, Qt.TextElideMode.ElideRight, text_width)
         painter.drawText(text_left, bg_rect.top() + 16, elided_title)
 
-        painter.setFont(QFont("Sans Serif", 8))
+        painter.setFont(self._font_artist)
         painter.setPen(QColor(255, 255, 255, 150))
-        artist_metrics = QFontMetrics(painter.font())
-        elided_artist = artist_metrics.elidedText(artist_str, Qt.TextElideMode.ElideRight, text_width)
+        elided_artist = self._fm_artist.elidedText(artist_str, Qt.TextElideMode.ElideRight, text_width)
         painter.drawText(text_left, bg_rect.top() + 30, elided_artist)
 
         painter.restore()
@@ -180,6 +193,7 @@ class SmallPlaylistPage(QWidget):
         self.list_widget = QListWidget()
         self.list_widget.setObjectName("SmallPlaylistList")
         self.list_widget.setItemDelegate(SmallPlaylistDelegate(self.list_widget))
+        self.list_widget.setUniformItemSizes(True)
         self.list_widget.setSpacing(4)
         self.list_widget.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.list_widget.setVerticalScrollMode(QListWidget.ScrollMode.ScrollPerPixel)
@@ -293,7 +307,7 @@ class SmallPlaylistPage(QWidget):
                 item.setData(Qt.ItemDataRole.DisplayRole, self._display_title(track))
                 item.setData(Qt.ItemDataRole.UserRole + 1, self._display_artist(track))
                 item.setData(Qt.ItemDataRole.UserRole + 2, self._display_duration(track))
-                art_path = self._art_path(track.get("art_url") or track.get("cover_path") or track.get("album_art"))
+                art_path = self._art_path(track.get("custom_art_url") or track.get("art_url") or track.get("cover_path") or track.get("album_art"))
                 item.setData(Qt.ItemDataRole.UserRole + 3, art_path)
                 item.setSizeHint(QSize(0, 46))
                 self.list_widget.addItem(item)

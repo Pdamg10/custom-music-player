@@ -1,6 +1,7 @@
 import os
 from typing import Any, Callable, Dict, List, Optional
 
+from PyQt6 import sip
 from PyQt6.QtCore import QPoint, QRectF, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import (
     QBrush,
@@ -74,6 +75,8 @@ def get_playlist_cover_pixmap(
 
     if custom_cover and os.path.exists(custom_cover):
         final_pixmap = get_cached_rounded_pixmap(custom_cover, size, size, radius=radius, accent_color=clean_accent)
+        if len(_PLAYLIST_COVER_CACHE) >= 120:
+            _PLAYLIST_COVER_CACHE.clear()
         _PLAYLIST_COVER_CACHE[cache_key] = final_pixmap
         return final_pixmap
 
@@ -655,10 +658,10 @@ class PlaylistTrackCard(QFrame):
                     font-size: 15px;
                     border: none;
                 }
-                QPushButton:hover {{
+                QPushButton:hover {
                     background-color: rgba(255, 255, 255, 0.15);
                     color: #ffffff;
-                }}
+                }
             """)
 
     def _on_toggle_fav(self) -> None:
@@ -1074,7 +1077,7 @@ class PlaylistDetailView(QWidget):
                     orig_style = widget.styleSheet()
                     clean_accent = self.accent_color.split(";")[0].strip() or "#ff1744"
                     widget.setStyleSheet(f"QFrame {{ border: 2px solid {clean_accent}; background-color: rgba(255, 255, 255, 0.15); border-radius: 12px; }}")
-                    QTimer.singleShot(1500, lambda w=widget, s=orig_style: w.setStyleSheet(s) if w else None)
+                    QTimer.singleShot(1500, lambda w=widget, s=orig_style: w.setStyleSheet(s) if not sip.isdeleted(w) else None)
                     return
 
 
@@ -1301,14 +1304,17 @@ class PlaylistsPageView(QWidget):
 
     def _open_create_dialog(self) -> None:
         dialog = CreatePlaylistDialog(accent_color=self.accent_color, parent=self.window())
-        if dialog.exec():
-            name = dialog.get_playlist_name()
-            if name:
-                new_id = self.db.create_playlist(name)
-                self.grid_view.refresh()
-                self.playlist_changed.emit()
-                if new_id:
-                    self._on_playlist_clicked({"id": new_id, "name": name})
+        try:
+            if dialog.exec():
+                name = dialog.get_playlist_name()
+                if name:
+                    new_id = self.db.create_playlist(name)
+                    self.grid_view.refresh()
+                    self.playlist_changed.emit()
+                    if new_id:
+                        self._on_playlist_clicked({"id": new_id, "name": name})
+        finally:
+            dialog.deleteLater()
 
     def _on_detail_playlist_updated(self) -> None:
         self.grid_view.refresh()
@@ -1634,7 +1640,8 @@ class MusicHomeView(QWidget):
             self.floating_search_nav.update_accent_color(accent_color)
         if hasattr(self, 'page_playlist_detail') and self.page_playlist_detail:
             self.page_playlist_detail.update_accent_color(accent_color)
-        self.refresh_all()
+        # No emitir playlist_changed en cambio puro de acento (evita cascada triple de reconstrucciones)
+        self.refresh_all(emit_signal=False)
 
     def _scroll_search_to_current_track(self) -> None:
         curr = None
@@ -1672,7 +1679,7 @@ class MusicHomeView(QWidget):
                 clean_accent = self.accent_color.split(";")[0].strip() or "#ff1744"
                 orig_s = r_w.styleSheet()
                 r_w.setStyleSheet(f"QFrame {{ background: rgba(255, 255, 255, 0.20); border: 2px solid {clean_accent}; border-radius: 10px; }}")
-                QTimer.singleShot(1500, lambda w=r_w, s=orig_s: w.setStyleSheet(s) if w else None)
+                QTimer.singleShot(1500, lambda w=r_w, s=orig_s: w.setStyleSheet(s) if not sip.isdeleted(w) else None)
                 return
 
     def showEvent(self, event) -> None:
@@ -1694,18 +1701,18 @@ class MusicHomeView(QWidget):
             self._refresh_recents()
             self._refresh_top_played()
 
-    def refresh_all(self) -> None:
+    def refresh_all(self, emit_signal: bool = True) -> None:
         """Refresca todas las secciones de la vista principal."""
         vbar = self.scroll_home.verticalScrollBar() if hasattr(self, "scroll_home") and self.scroll_home else None
         saved_pos = vbar.value() if vbar else 0
         self._refresh_recents()
         self._refresh_top_played()
         self._refresh_playlists()
-        self.playlist_changed.emit()
+        if emit_signal:
+            self.playlist_changed.emit()
         if saved_pos > 0 and vbar:
-            from PyQt6.QtCore import QTimer
-            QTimer.singleShot(0, lambda: vbar.setValue(saved_pos))
-            QTimer.singleShot(60, lambda: vbar.setValue(saved_pos))
+            QTimer.singleShot(0, lambda vb=vbar, pos=saved_pos: vb.setValue(pos) if not sip.isdeleted(vb) else None)
+            QTimer.singleShot(60, lambda vb=vbar, pos=saved_pos: vb.setValue(pos) if not sip.isdeleted(vb) else None)
 
     def _refresh_recents(self) -> None:
         while self.recents_layout.count():
@@ -1882,13 +1889,16 @@ class MusicHomeView(QWidget):
         dlg = CreatePlaylistDialog(
             accent_color=self.accent_color, parent=self.window()
         )
-        if dlg.exec() == QDialog.DialogCode.Accepted:
-            name = dlg.get_playlist_name()
-            if name:
-                new_id = self.db.create_playlist(name)
-                if new_id:
-                    self._refresh_playlists()
-                    self.playlist_changed.emit()
+        try:
+            if dlg.exec() == QDialog.DialogCode.Accepted:
+                name = dlg.get_playlist_name()
+                if name:
+                    new_id = self.db.create_playlist(name)
+                    if new_id:
+                        self._refresh_playlists()
+                        self.playlist_changed.emit()
+        finally:
+            dlg.deleteLater()
 
     def _open_playlist_detail(self, pl_data: dict) -> None:
         pl_id = pl_data.get("id")

@@ -1,7 +1,7 @@
 from typing import List, Optional
 from PyQt6.QtCore import Qt, QRectF, QPointF
 from PyQt6.QtGui import QPainter, QPainterPath, QColor, QPen, QBrush, QLinearGradient
-from PyQt6.QtWidgets import QSlider
+from PyQt6.QtWidgets import QSlider, QWidget
 
 class Y2KVolumeSlider(QSlider):
     """
@@ -9,7 +9,7 @@ class Y2KVolumeSlider(QSlider):
     Incluye cápsula contorneada con bordes redondeados, relleno en degradado
     y un handle en forma de estrella/diamante de 4 puntas móvil en el extremo del relleno.
     """
-    def __init__(self, parent: Optional[QSlider] = None) -> None:
+    def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(Qt.Orientation.Horizontal, parent)
         self.accent_color: str = "#ff1744"
         self.gradient_colors: List[str] = ["#ff1744", "#7b1fa2", "#0c0c10"]
@@ -53,12 +53,14 @@ class Y2KVolumeSlider(QSlider):
         if event.button() == Qt.MouseButton.LeftButton:
             self._update_val_from_pos(event.position().x())
             event.accept()
+            return
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event) -> None:
         if event.buttons() & Qt.MouseButton.LeftButton:
             self._update_val_from_pos(event.position().x())
             event.accept()
+            return
         super().mouseMoveEvent(event)
 
     def wheelEvent(self, event) -> None:
