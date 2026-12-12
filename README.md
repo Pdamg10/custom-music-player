@@ -158,44 +158,64 @@ Las teclas multimedia y controles de dispositivos se **detectan y conectan autom
 
 ## 📁 Estructura del Proyecto
 
+> **Separación de plataformas:** La **raíz del repositorio** mantiene la edición principal para **Linux** (preservando rutas locales, `build.sh` y autostart), mientras que la carpeta **[`windows/`](windows/README.md)** contiene una edición **100% autocontenida para Windows 10/11** (`main.py`, `ui/`, `assets/`, `requirements.txt`, `CustomMusicPlayer.spec` y `build_windows.bat`) para desarrollar y corregir detalles específicos de Windows sin tocar ni afectar la versión de Linux.
+
 ```text
 custom-music-player/
-├── main.py                     # Punto de entrada principal (Qt App, MPRIS2/SMTC, bandeja del sistema)
-├── audio_engine.py             # Motor de audio nativo (PyQt6 QMediaPlayer / FFmpeg / soporte local y streams)
+├── main.py                     # Punto de entrada Linux (Qt App, MPRIS2, bandeja del sistema)
+├── audio_engine.py             # Motor de audio nativo (libmpv / PyQt6 QMediaPlayer, local y streams)
+├── audio_enhancer.py           # DSP psicoacústico adaptativo y backend libmpv vía ctypes
 ├── database_manager.py         # Persistencia SQLite (WAL) para biblioteca, historial, playlists y letras
-├── config_manager.py           # Gestor de configuración JSON multiplataforma (%APPDATA% / XDG)
+├── config_manager.py           # Gestor de configuración JSON multiplataforma (XDG / %APPDATA%)
+├── performance_profile.py      # Detección automática de hardware (low / balanced / high)
 ├── library_manager.py          # Escaneo asíncrono y extracción de metadatos de biblioteca musical
 ├── lyrics_manager.py           # Gestor de letras (.lrc) con limpieza de metadatos y caché local
 ├── lyrics_translator.py        # Motor de traducción Online (GTX) y Offline (Argos Translate)
+├── letras_provider.py          # Proveedor adicional de letras
 ├── online_stream_manager.py    # Motor de resolución y descarga de audio para YouTube y Spotify (yt-dlp)
+├── remote_server.py            # Servidor LAN estilo Spotify Connect (HTTP/WS + mDNS + QR/PIN)
 ├── mpris_server.py             # Servidor D-Bus MPRIS2 con soporte de Object Paths saneados (Linux)
-├── win_media_client.py         # Integración nativa con Windows SMTC (Windows)
-├── CustomMusicPlayer.spec       # Especificación PyInstaller para empaquetado y distribución
+├── win_media_client.py         # Integración nativa con Windows SMTC
+├── CustomMusicPlayer.spec      # Especificación PyInstaller para compilación en Linux
 ├── build.sh                    # Script de compilación para binario ejecutable en Linux
-├── build_windows.bat           # Script de compilación para ejecutable en Windows
-├── requirements.txt            # Dependencias de Python multiplataforma
+├── requirements.txt            # Dependencias de Python (Linux)
 │
 ├── assets/                     # Recursos gráficos e iconos de la aplicación
 │   ├── icon.ico
-│   └── icon.png
+│   ├── icon.png
+│   └── icons/
 │
-└── ui/                         # Interfaz Gráfica PyQt6
-    ├── player_widget.py        # Widget flotante principal (Modo Pequeño y Modo Compacto)
-    ├── expanded_view.py        # Vista expandida con biblioteca, ondas radiales, tocadiscos y letras
-    ├── music_home_view.py      # Explorador de biblioteca, canciones, álbumes, artistas y playlists
-    ├── add_link_dialog.py      # Diálogo modal para reproducir y descargar enlaces de YouTube/Spotify
-    ├── font_manager.py         # Gestor dinámico de tipografías del sistema y locales
-    ├── context_menus.py        # Menús contextuales unificados para canciones, listas y opciones rápidas
-    ├── personalization_dialog.py # Diálogo unificado de personalización (colores, fuentes, fondos, visualizadores)
-    ├── small_playlist.py       # Lista de canciones ligera con delegado personalizado
-    ├── unified_mode_menu.py    # Menú unificado de cambio de modos y accesos rápidos
-    ├── y2k_volume_slider.py    # Deslizador de volumen estilo Y2K con tirador de estrella
-    ├── lyrics_view_widget.py   # Visualizador interactivo de letras sincronizadas con menú de traducción 🌐
-    ├── styles.py               # Tokens de diseño, constantes y generador de estilos QSS
-    ├── color_extractor.py      # Extractor de colores dominantes y generador de degradados
-    ├── marquee_label.py        # Etiqueta con desplazamiento horizontal animado para títulos largos
-    ├── equalizer_widget.py     # Indicador visual de barras de ecualización reactivas
-    └── image_cache.py          # Gestor de caché y renderizado acelerado de carátulas e imágenes
+├── ui/                         # Interfaz Gráfica PyQt6 (Linux)
+│   ├── player_widget.py        # Widget flotante principal (Modo Pequeño y Modo Compacto)
+│   ├── expanded_view.py        # Vista expandida con biblioteca, ondas radiales, tocadiscos y letras
+│   ├── music_home_view.py      # Explorador de biblioteca, canciones, álbumes, artistas y playlists
+│   ├── add_link_dialog.py      # Diálogo modal para reproducir y descargar enlaces de YouTube/Spotify
+│   ├── remote_connect_dialog.py# Diálogo de emparejamiento QR/PIN para control remoto LAN
+│   ├── font_manager.py         # Gestor dinámico de tipografías del sistema y locales
+│   ├── context_menus.py        # Menús contextuales unificados para canciones, listas y opciones rápidas
+│   ├── personalization_dialog.py # Diálogo unificado de personalización (colores, fuentes, fondos, visualizadores)
+│   ├── small_playlist.py       # Lista de canciones ligera con delegado personalizado
+│   ├── unified_mode_menu.py    # Menú unificado de cambio de modos y accesos rápidos
+│   ├── floating_nav.py         # Barra de navegación flotante
+│   ├── seek_slider.py          # Barra de progreso interactiva con ghost-drag
+│   ├── y2k_volume_slider.py    # Deslizador de volumen estilo Y2K con tirador de estrella
+│   ├── lyrics_view_widget.py   # Visualizador interactivo de letras sincronizadas con menú de traducción 🌐
+│   ├── kinetic_lyrics_widget.py# Letras cinéticas sincronizadas con estilo RGB Essential Graphics
+│   ├── styles.py               # Tokens de diseño, constantes y generador de estilos QSS
+│   ├── color_extractor.py      # Extractor de colores dominantes y generador de degradados
+│   ├── icon_manager.py         # Gestor de iconos de interfaz
+│   ├── marquee_label.py        # Etiqueta con desplazamiento horizontal animado para títulos largos
+│   └── image_cache.py          # Gestor de caché y renderizado acelerado de carátulas e imágenes
+│
+└── windows/                    # Edición Windows 10/11 autocontenida e independiente de Linux
+    ├── README.md               # Guía rápida específica de Windows
+    ├── main.py                 # Punto de entrada Windows (backend Qt nativo, AppUserModelID, SMTC)
+    ├── requirements.txt        # Dependencias saneadas para Windows (Python 3.10 - 3.13+)
+    ├── requirements-optional.txt # Opcionales: argostranslate (offline) y pyinstaller
+    ├── CustomMusicPlayer.spec  # Especificación PyInstaller exclusiva de Windows
+    ├── build_windows.bat       # Script de compilación a dist\CustomMusicPlayer.exe
+    ├── assets/                 # Iconos y recursos de Windows
+    └── ui/                     # Interfaz PyQt6 independiente para ajustes de Windows/DWM
 ```
 
 ---
@@ -231,17 +251,26 @@ custom-music-player/
 
 ### 🪟 En Windows (10 / 11)
 
+La edición de Windows vive de forma independiente dentro de la carpeta [`windows/`](windows/README.md):
+
 1. **Instalar dependencias y ejecutar:**
    ```cmd
-   pip install -r requirements.txt
+   cd windows
+   python -m venv .venv
+   .venv\Scripts\activate
+   python -m pip install -r requirements.txt
    python main.py
    ```
+   > **Notas de dependencias en Windows:**
+   > * `winsdk` (SMTC) se instala automáticamente en Python ≤ 3.11 (`winsdk>=1.0.0b10`); en Python 3.12+ se omite sin romper la instalación y la app funciona normalmente.
+   > * Para habilitar traducción offline (`argostranslate`) o compilar el `.exe`, instala también `python -m pip install -r requirements-optional.txt`.
 
 2. **Generar Ejecutable `.exe`:**
    ```cmd
+   cd windows
    build_windows.bat
    ```
-   El ejecutable se generará en `dist\CustomMusicPlayer.exe`.
+   El ejecutable se generará en `windows\dist\CustomMusicPlayer.exe`.
 
 ---
 

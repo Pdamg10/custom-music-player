@@ -1,0 +1,6 @@
+# Dependencias opcionales para Windows
+# Traduccion offline de letras (la traduccion online funciona sin este paquete):
+argostranslate>=1.9.0
+
+# Empaquetado a .exe portable:
+pyinstaller>=6.0.0

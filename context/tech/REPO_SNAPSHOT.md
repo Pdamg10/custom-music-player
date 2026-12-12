@@ -35,6 +35,7 @@ Retrofit baseline for `custom-music-player` (AIEF Level `L3`). Edit freely as th
 - `templates/` — AIEF minimal starter templates
 - `ui/` — PyQt6 UI views, dialogs, visualizers, themes, and custom widgets
 - `win_media_client.py` — Windows SMTC media controller
+- `windows/` — Isolated, self-contained Windows edition (`main.py`, `ui/`, `assets/`, `requirements.txt`, `requirements-optional.txt`, `CustomMusicPlayer.spec`, `build_windows.bat`, `README.md`) so Windows UI/dependency fixes can evolve without touching the Linux root runtime
 - `workflow/` — AIEF workflow phases (`proposal`, `design`, `implement`, `review`)
 
 ## Modules / Services

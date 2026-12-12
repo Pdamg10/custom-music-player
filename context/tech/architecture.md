@@ -15,7 +15,7 @@
 
 ## Boundaries
 - **GUI Thread vs Background I/O**: All DB writes must go through `DatabaseManager.enqueue_write(...)` (and `shutdown()` on exit); downloads, library scans, and translation requests must stay off the Qt main thread.
-- **Platform Isolation**: Never import Linux-only (`dbus-next`) or Windows-only (`winsdk`) modules unconditionally; keep OS-specific code inside `mpris_server.py`, `win_media_client.py`, and platform guards in `config_manager.py` / `main.py`.
+- **Platform Isolation**: Linux runtime stays in the repository root (preserving `~/.config/autostart/custom-music-player.desktop` and `./build.sh`), while the Windows edition lives in the self-contained `windows/` directory so Windows-specific UI/DWM and dependency changes (`windows/requirements.txt`, `windows/main.py`, `windows/ui/`) never risk regressing Linux. Never import Linux-only (`dbus-next`) or Windows-only (`winsdk`) modules unconditionally.
 - **Presentation vs Data**: `ui/` renders state and emits user actions; persistence, audio decoding, and stream resolution belong in top-level service modules.
 
 ## Risks
