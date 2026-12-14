@@ -4,7 +4,7 @@ import threading
 import time
 from typing import Optional, Dict, Any, List
 
-from PyQt6.QtCore import QObject, QTimer, pyqtSignal, pyqtSlot, QUrl
+from PyQt6.QtCore import QObject, QTimer, Qt, pyqtSignal, pyqtSlot, QUrl
 from PyQt6.QtMultimedia import QMediaDevices, QMediaPlayer, QAudioOutput
 
 from audio_enhancer import (
@@ -30,10 +30,9 @@ class AudioEngine(QObject):
     loop_status_changed = pyqtSignal(str)
     shuffle_status_changed = pyqtSignal(bool)
     player_available = pyqtSignal(bool, str)
-    players_list_changed = pyqtSignal(list)
-    bus_connection_changed = pyqtSignal(bool)
     playlist_updated = pyqtSignal(list)
     playback_recorded = pyqtSignal(dict)
+    _qt_invoke = pyqtSignal(object)
 
     def __init__(self, config: ConfigManager, parent: Optional[QObject] = None) -> None:
         super().__init__(parent)
@@ -42,6 +41,10 @@ class AudioEngine(QObject):
 
         self._using_mpv: bool = False
         self._dsp_track_gen: int = 0
+        self._track_load_gen: int = 0
+        self._stream_retry_count: int = 0
+        self._local_eof_retry_count: int = 0
+        self._qt_invoke.connect(self._execute_qt_invoke, Qt.ConnectionType.QueuedConnection)
         self._current_quality: AudioQualityInfo = AudioQualityInfo(
             tier="standard", bitrate_kbps=0, sample_rate=44100, channels=2, codec="audio"
         )
@@ -62,6 +65,7 @@ class AudioEngine(QObject):
         self.output_monitor.output_device_changed.connect(self._on_output_device_changed)
 
         self.playlist: List[Dict[str, Any]] = []
+        self._path_to_index: Dict[str, int] = {}
         self.shuffled_indices: List[int] = []
         self.current_index: int = self.config.get("current_index", 0)
         self.loop_status: str = self.config.get("loop_mode", "None")
@@ -94,6 +98,29 @@ class AudioEngine(QObject):
         if music_folder and os.path.exists(music_folder):
             self.load_music_folder(music_folder, auto_play=False)
 
+    @pyqtSlot(object)
+    def _execute_qt_invoke(self, fn: Any) -> None:
+        if callable(fn):
+            try:
+                fn()
+            except Exception as e:
+                print(f"[AudioEngine] Error en callback Qt: {e}")
+
+    @staticmethod
+    def _state_to_str(state: QMediaPlayer.PlaybackState) -> str:
+        return {
+            QMediaPlayer.PlaybackState.PlayingState: "Playing",
+            QMediaPlayer.PlaybackState.PausedState: "Paused",
+        }.get(state, "Stopped")
+
+    def _rebuild_path_index(self) -> None:
+        mapping: Dict[str, int] = {}
+        for i, track in enumerate(self.playlist):
+            p = track.get("file_path") or track.get("path")
+            if p:
+                mapping[p] = i
+        self._path_to_index = mapping
+
     @property
     def current_track(self) -> Optional[Dict[str, Any]]:
         """Devuelve el diccionario de metadatos de la pista actualmente cargada o en reproducción."""
@@ -111,12 +138,7 @@ class AudioEngine(QObject):
         """Sincroniza metadatos y estado actual de reproducción con la UI."""
         if self.playlist and 0 <= self.current_index < len(self.playlist):
             self.metadata_changed.emit(self.current_metadata)
-            state = self.player.playbackState()
-            status_str = {
-                QMediaPlayer.PlaybackState.PlayingState: "Playing",
-                QMediaPlayer.PlaybackState.PausedState: "Paused",
-            }.get(state, "Stopped")
-            self.playback_status_changed.emit(status_str)
+            self.playback_status_changed.emit(self._state_to_str(self.player.playbackState()))
             self.volume_changed.emit(self.audio_output.volume())
             self.loop_status_changed.emit(self.loop_status)
             self.shuffle_status_changed.emit(self.is_shuffle)
@@ -143,6 +165,7 @@ class AudioEngine(QObject):
         raw_tracks = scan_music_folder_fast(folder_path)
         sort_key = self.config.get("library_sort_order", "recent")
         self.playlist = sort_tracks(raw_tracks, sort_key)
+        self._rebuild_path_index()
         self._rebuild_shuffle_indices()
         self.playlist_updated.emit(self.playlist)
         self.player_available.emit(True, f"Nativo ({len(self.playlist)} canciones)")
@@ -161,7 +184,7 @@ class AudioEngine(QObject):
         if self.scanner_thread and self.scanner_thread.isRunning():
             self.scanner_thread.requestInterruption()
             self.scanner_thread.quit()
-            self.scanner_thread.wait()
+            self.scanner_thread.wait(1500)
 
         self.scanner_thread = LibraryScannerThread(folder_path, self)
         self.scanner_thread.metadata_updated.connect(self._on_metadata_item_updated)
@@ -174,7 +197,7 @@ class AudioEngine(QObject):
         if self.scanner_thread and self.scanner_thread.isRunning():
             self.scanner_thread.requestInterruption()
             self.scanner_thread.quit()
-            self.scanner_thread.wait()
+            self.scanner_thread.wait(1500)
 
     def _flush_current_index(self) -> None:
         """Persiste en disco el índice actual tras agrupar cambios rápidos de pista."""
@@ -193,14 +216,25 @@ class AudioEngine(QObject):
 
     @pyqtSlot(str, str)
     def _on_output_device_changed(self, device_type: str, device_name: str) -> None:
-        """Re-adapta el DSP en vivo al conectar/desconectar parlantes, Bluetooth o cable."""
+        """Re-adapta el DSP en vivo y mantiene el audio fluido al cambiar parlantes, Bluetooth o cable."""
         if self._using_mpv:
+            try:
+                if hasattr(self.player, "_set_prop_str"):
+                    self.player._set_prop_str("audio-device", "auto")
+            except Exception:
+                pass
             self._apply_adaptive_dsp(self._current_quality)
         else:
             try:
+                was_playing = self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState
+                pos_ms = int(self.player.position()) if was_playing else 0
                 default_dev = QMediaDevices.defaultAudioOutput()
                 if default_dev and not default_dev.isNull() and hasattr(self.audio_output, "setDevice"):
                     self.audio_output.setDevice(default_dev)
+                if was_playing and self.player.playbackState() != QMediaPlayer.PlaybackState.PlayingState:
+                    if pos_ms > 0:
+                        self.player.setPosition(pos_ms)
+                    self.player.play()
             except Exception:
                 pass
 
@@ -249,7 +283,7 @@ class AudioEngine(QObject):
                                 if q_info.replaygain_db is not None:
                                     curr["replaygain_db"] = q_info.replaygain_db
                         self._apply_adaptive_dsp(q_info)
-                QTimer.singleShot(0, _apply)
+                self._qt_invoke.emit(_apply)
             except Exception:
                 pass
 
@@ -278,8 +312,18 @@ class AudioEngine(QObject):
             return
         target_path = meta.get("file_path") or meta.get("path")
         if target_path:
+            pos = self._path_to_index.get(target_path)
+            if pos is not None and 0 <= pos < len(self.playlist):
+                track = self.playlist[pos]
+                if (track.get("file_path") or track.get("path")) == target_path:
+                    track.update(meta)
+                    if pos == self.current_index:
+                        self.current_metadata = track
+                        self.metadata_changed.emit(track)
+                    return
             for i, track in enumerate(self.playlist):
                 if (track.get("file_path") or track.get("path")) == target_path:
+                    self._path_to_index[target_path] = i
                     track.update(meta)
                     if i == self.current_index:
                         self.current_metadata = track
@@ -302,6 +346,7 @@ class AudioEngine(QObject):
             curr_track = self.playlist[self.current_index] if (self.playlist and 0 <= self.current_index < len(self.playlist)) else None
             sort_key = self.config.get("library_sort_order", "recent")
             self.playlist = sort_tracks(enriched_tracks, sort_key)
+            self._rebuild_path_index()
             if curr_track:
                 target_path = curr_track.get("file_path") or curr_track.get("path")
                 target_id = curr_track.get("track_id")
@@ -367,7 +412,7 @@ class AudioEngine(QObject):
                         if self.current_index == index:
                             self.current_metadata = self.playlist[index]
                             self.metadata_changed.emit(self.current_metadata)
-                QTimer.singleShot(0, _apply)
+                self._qt_invoke.emit(_apply)
             except Exception as e:
                 print(f"[AudioEngine] Error leyendo metadatos asíncronos de {file_path}: {e}")
 
@@ -380,6 +425,9 @@ class AudioEngine(QObject):
         self.current_index = index
         self._last_pos_sec = -1
         self._playback_logged = False
+        self._track_load_gen += 1
+        self._stream_retry_count = 0
+        self._local_eof_retry_count = 0
         track = self.playlist[index]
         file_path = track.get("file_path") or track.get("path") or ""
 
@@ -423,14 +471,17 @@ class AudioEngine(QObject):
                     pass
         self.playlist.append(track_meta)
         new_index = len(self.playlist) - 1
+        fp_key = track_meta.get("file_path") or track_meta.get("path") if isinstance(track_meta, dict) else ""
+        if fp_key:
+            self._path_to_index[fp_key] = new_index
         self._rebuild_shuffle_indices()
 
-        # Registrar en base de datos para sincronizar búsquedas e historial inmediatamente
+        # Registrar en base de datos de forma asíncrona para nunca bloquear el hilo GUI
         if hasattr(self, "db") and self.db and track_meta:
             try:
-                self.db.upsert_or_migrate_track(track_meta)
+                self.db.enqueue_write(self.db.upsert_or_migrate_track, dict(track_meta))
             except Exception as e:
-                print(f"[AudioEngine] Error registrando pista en DB: {e}")
+                print(f"[AudioEngine] Error encolando pista en DB: {e}")
 
         self.playlist_updated.emit(self.playlist)
         if play_now:
@@ -439,11 +490,7 @@ class AudioEngine(QObject):
 
     def get_playback_status(self) -> str:
         """Devuelve el estado de reproducción actual en formato MPRIS ('Playing', 'Paused', 'Stopped')."""
-        state = self.player.playbackState()
-        return {
-            QMediaPlayer.PlaybackState.PlayingState: "Playing",
-            QMediaPlayer.PlaybackState.PausedState: "Paused",
-        }.get(state, "Stopped")
+        return self._state_to_str(self.player.playbackState())
 
     @pyqtSlot(str, str)
     def dispatch_media_action(self, action: str, source: str = "os") -> None:
@@ -813,10 +860,7 @@ class AudioEngine(QObject):
 
     @pyqtSlot(QMediaPlayer.PlaybackState)
     def _on_playback_state_changed(self, state: QMediaPlayer.PlaybackState) -> None:
-        status_str = {
-            QMediaPlayer.PlaybackState.PlayingState: "Playing",
-            QMediaPlayer.PlaybackState.PausedState: "Paused",
-        }.get(state, "Stopped")
+        status_str = self._state_to_str(state)
         if state == QMediaPlayer.PlaybackState.PlayingState and not self._playback_logged and self.current_metadata:
             self._mark_playback_started()
         self.playback_status_changed.emit(status_str)
@@ -828,44 +872,49 @@ class AudioEngine(QObject):
         print(f"[AudioEngine] QMediaPlayer Error ({error}): {error_string}")
         if self.current_metadata and (self.current_metadata.get("is_online_stream") or str(self.current_metadata.get("file_path", "")).startswith("http")):
             curr_pos = max(0, self.player.position())
-            retry_count = getattr(self, '_stream_retry_count', 0)
-            if retry_count < 3:
-                self._stream_retry_count = retry_count + 1
-                from PyQt6.QtCore import QTimer
-                QTimer.singleShot(1200, lambda: self._resume_stream_at(curr_pos))
+            expected_gen = self._track_load_gen
+            if self._stream_retry_count < 3:
+                self._stream_retry_count += 1
+                QTimer.singleShot(
+                    1200,
+                    lambda g=expected_gen, p=curr_pos: self._resume_stream_at(p, g) if g == self._track_load_gen else None,
+                )
 
-    def _resume_stream_at(self, pos_ms: int) -> None:
+    def _resume_stream_at(self, pos_ms: int, expected_gen: Optional[int] = None) -> None:
         """Reanuda la reproducción de un stream online tras desconexión de red o término abrupto de conexión."""
         if not self.current_metadata:
             return
+        gen = self._track_load_gen if expected_gen is None else expected_gen
         source_url = self.current_metadata.get("source_url") or self.current_metadata.get("file_path")
         if not source_url:
             return
 
-        def _worker():
+        def _worker() -> None:
             try:
                 from online_stream_manager import extract_online_stream_info
                 fresh_meta = extract_online_stream_info(source_url)
                 fresh_stream_url = fresh_meta.get("file_path")
                 if fresh_stream_url:
-                    from PyQt6.QtCore import QTimer
-                    def _apply():
+                    def _apply() -> None:
+                        if gen != self._track_load_gen or not self.current_metadata:
+                            return
                         self.current_metadata["file_path"] = fresh_stream_url
                         self.player.setSource(QUrl(fresh_stream_url))
                         self.player.setPosition(pos_ms)
                         self.player.play()
-                    QTimer.singleShot(0, _apply)
+                    self._qt_invoke.emit(_apply)
             except Exception as e:
                 print(f"[AudioEngine] Error reanudando stream: {e}")
-                from PyQt6.QtCore import QTimer
-                def _fallback():
-                    self.player.setPosition(pos_ms)
-                    self.player.play()
-                QTimer.singleShot(500, _fallback)
+                def _schedule_fallback() -> None:
+                    if gen != self._track_load_gen:
+                        return
+                    QTimer.singleShot(
+                        500,
+                        lambda: (self.player.setPosition(pos_ms), self.player.play()) if gen == self._track_load_gen else None,
+                    )
+                self._qt_invoke.emit(_schedule_fallback)
 
-        import threading
-        t = threading.Thread(target=_worker, daemon=True)
-        t.start()
+        threading.Thread(target=_worker, daemon=True).start()
 
     @pyqtSlot(QMediaPlayer.MediaStatus)
     def _on_media_status_changed(self, status: QMediaPlayer.MediaStatus) -> None:
@@ -886,23 +935,24 @@ class AudioEngine(QObject):
             # (si duraba más de 15 segundos y terminó con más de 4 segundos de antelación)
             if track_dur_ms > 15000 and curr_pos_ms < (track_dur_ms - 4000):
                 if is_online:
-                    retry_count = getattr(self, '_stream_retry_count', 0)
-                    if retry_count < 4:
-                        self._stream_retry_count = retry_count + 1
+                    if self._stream_retry_count < 4:
+                        self._stream_retry_count += 1
                         print(f"[AudioEngine] Stream interrumpido en {curr_pos_ms // 1000}s de {track_dur_ms // 1000}s. Reanudando...")
-                        self._resume_stream_at(curr_pos_ms)
+                        self._resume_stream_at(curr_pos_ms, self._track_load_gen)
                         return
                     else:
                         print("[AudioEngine] Se superaron los reintentos de stream.")
                         self._stream_retry_count = 0
                 else:
-                    if curr_pos_ms < (track_dur_ms * 0.90):
-                        print(f"[AudioEngine] Archivo cortado prematuramente en {curr_pos_ms // 1000}s de {track_dur_ms // 1000}s. Reintentando...")
+                    if curr_pos_ms < (track_dur_ms * 0.90) and self._local_eof_retry_count < 2:
+                        self._local_eof_retry_count += 1
+                        print(f"[AudioEngine] Archivo cortado prematuramente en {curr_pos_ms // 1000}s de {track_dur_ms // 1000}s. Reintentando ({self._local_eof_retry_count}/2)...")
                         self.player.setPosition(curr_pos_ms)
                         self.player.play()
                         return
 
             self._stream_retry_count = 0
+            self._local_eof_retry_count = 0
 
             if self.loop_status == "Track":
                 self._playback_logged = False

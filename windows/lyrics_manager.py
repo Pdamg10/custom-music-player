@@ -25,7 +25,9 @@ class LyricLine:
 
 def sanitize_filename(name: str) -> str:
     """Limpia cadenas para usarlas de forma segura como nombre de archivo."""
-    return re.sub(r'[\\/*?:"<>|]', "", name).strip().replace(" ", "_").lower()
+    cleaned = re.sub(r'[\\/*?:"<>|]', "", name or "").strip().replace(" ", "_").lower()
+    cleaned = cleaned.strip(".")[:96]
+    return cleaned or "unknown"
 
 
 def parse_lrc_content(lrc_text: str) -> Tuple[List[LyricLine], bool]:
@@ -144,7 +146,16 @@ def get_offline_lyrics(file_path: str) -> Optional[str]:
                     val = tags[key]
                     text = getattr(val, "text", str(val))
                     if isinstance(text, list):
-                        text = "\n".join(str(t) for t in text)
+                        formatted_lines = []
+                        for item in text:
+                            if isinstance(item, tuple) and len(item) >= 2:
+                                txt_part, ts_ms = str(item[0]).strip(), int(item[1])
+                                if txt_part:
+                                    secs = max(0.0, ts_ms / 1000.0)
+                                    formatted_lines.append(f"[{int(secs // 60):02d}:{secs % 60:05.2f}]{txt_part}")
+                            else:
+                                formatted_lines.append(str(item))
+                        text = "\n".join(formatted_lines)
                     if text and text.strip():
                         return _clean_raw_text(text)
 
@@ -253,11 +264,17 @@ def save_cached_lyrics(title: str, artist: str, lyrics_text: str) -> None:
     for a_key, t_key in keys:
         fn = f"{sanitize_filename(a_key)}_{sanitize_filename(t_key)}.lrc"
         cache_file = os.path.join(CACHE_DIR, fn)
+        tmp_file = f"{cache_file}.{os.getpid()}.tmp"
         try:
-            with open(cache_file, "w", encoding="utf-8") as f:
+            with open(tmp_file, "w", encoding="utf-8") as f:
                 f.write(lyrics_text)
+            os.replace(tmp_file, cache_file)
         except Exception:
-            pass
+            try:
+                if os.path.exists(tmp_file):
+                    os.remove(tmp_file)
+            except OSError:
+                pass
 
 
 def clean_song_metadata(title: str, artist: str = "") -> Tuple[str, str]:
@@ -488,7 +505,7 @@ class LyricsFetcherThread(QThread):
 
         # 3. Si aún no tenemos sincronización, consultar online (LRCLIB)
         # Permite elevar canciones con texto plano a letras sincronizadas si están disponibles
-        if not is_synced and not raw_lyrics:
+        if not is_synced and not self.force_reload and not self.isInterruptionRequested():
             online_text = fetch_online_lyrics(title, artist, album, duration_sec)
             if online_text:
                 o_lines, o_synced = parse_lrc_content(online_text)

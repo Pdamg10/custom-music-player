@@ -367,11 +367,12 @@ class AddLinkDialog(QDialog):
         self.worker.start()
 
     def _on_worker_finished(self, w: LinkResolverWorker) -> None:
-        if self.worker is w:
+        if not sip.isdeleted(self) and self.worker is w:
             self.worker = None
         _RETIRING_LINK_WORKERS.discard(w)
         try:
-            w.deleteLater()
+            if not sip.isdeleted(w):
+                w.deleteLater()
         except Exception:
             pass
 
@@ -380,7 +381,7 @@ class AddLinkDialog(QDialog):
         if w is None:
             return
         self.worker = None
-        for sig in (w.status_updated, w.progress_updated, w.stream_ready, w.download_finished, w.failed):
+        for sig in (w.status_updated, w.progress_updated, w.stream_ready, w.download_finished, w.failed, w.finished):
             try:
                 sig.disconnect()
             except Exception:
@@ -389,12 +390,18 @@ class AddLinkDialog(QDialog):
             w.requestInterruption()
             _RETIRING_LINK_WORKERS.add(w)
             try:
-                w.finished.connect(lambda worker=w: (_RETIRING_LINK_WORKERS.discard(worker), worker.deleteLater()))
+                w.finished.connect(
+                    lambda worker=w: (
+                        _RETIRING_LINK_WORKERS.discard(worker),
+                        worker.deleteLater() if not sip.isdeleted(worker) else None,
+                    )
+                )
             except Exception:
                 pass
         else:
             try:
-                w.deleteLater()
+                if not sip.isdeleted(w):
+                    w.deleteLater()
             except Exception:
                 pass
 
@@ -426,6 +433,10 @@ class AddLinkDialog(QDialog):
         self.edit_url.setEnabled(True)
         self.lbl_status.setStyleSheet("color: #ff1744; border: none;")
         self.lbl_status.setText(f"✕ Error: {err_msg[:65]}...")
+
+    def done(self, result: int) -> None:
+        self._retire_worker()
+        super().done(result)
 
     def closeEvent(self, event) -> None:
         self._retire_worker()

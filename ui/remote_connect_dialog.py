@@ -296,7 +296,7 @@ class RemoteConnectDialog(QDialog):
 
     def _on_output_pc(self) -> None:
         if self.remote_server:
-            self.remote_server.set_active_output_device("pc", send_handoff=False)
+            self.remote_server.set_active_output_device("pc", send_handoff=True)
 
     def _on_regen_pin(self) -> None:
         if self.remote_server:

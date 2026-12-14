@@ -1,6 +1,7 @@
 import json
 import os
 import sys
+import tempfile
 import threading
 from contextlib import contextmanager
 from copy import deepcopy
@@ -116,12 +117,15 @@ class ConfigManager:
         self._ensure_dir()
         self._batch_depth: int = 0
         self._batch_dirty: bool = False
+        self._config_lock = threading.RLock()
         self._save_lock = threading.Lock()
+        self._io_lock = threading.Lock()
         self._save_timer: Optional[threading.Timer] = None
         self._pending_payload: Optional[str] = None
         self.config = self.load()
-        if _global_config_instance is None:
-            _global_config_instance = self
+        with _config_singleton_lock:
+            if _global_config_instance is None:
+                _global_config_instance = self
 
     def _ensure_dir(self):
         os.makedirs(CONFIG_DIR, exist_ok=True)
@@ -207,18 +211,23 @@ class ConfigManager:
             return deepcopy(DEFAULT_CONFIG)
 
     def _write_payload_atomic(self, payload: str) -> None:
-        tmp_path = f"{CONFIG_FILE}.tmp.{os.getpid()}"
-        try:
-            with open(tmp_path, "w", encoding="utf-8") as f:
-                f.write(payload)
-            os.replace(tmp_path, CONFIG_FILE)
-        except OSError as e:
-            print(f"[ConfigManager] Error guardando configuración: {e}")
+        with self._io_lock:
+            tmp_path: Optional[str] = None
             try:
-                if os.path.exists(tmp_path):
-                    os.remove(tmp_path)
-            except OSError:
-                pass
+                self._ensure_dir()
+                fd, tmp_path = tempfile.mkstemp(prefix=".config_", suffix=".tmp", dir=CONFIG_DIR)
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    f.write(payload)
+                os.replace(tmp_path, CONFIG_FILE)
+                tmp_path = None
+            except OSError as e:
+                print(f"[ConfigManager] Error guardando configuración: {e}")
+            finally:
+                if tmp_path and os.path.exists(tmp_path):
+                    try:
+                        os.remove(tmp_path)
+                    except OSError:
+                        pass
 
     def _async_save_worker(self) -> None:
         with self._save_lock:
@@ -233,7 +242,8 @@ class ConfigManager:
             self._batch_dirty = True
             return
         try:
-            payload = json.dumps(self.config, indent=2, ensure_ascii=False)
+            with self._config_lock:
+                payload = json.dumps(self.config, indent=2, ensure_ascii=False)
         except Exception as e:
             print(f"[ConfigManager] Error serializando configuración: {e}")
             return
@@ -408,9 +418,6 @@ class ConfigManager:
         self.config["recent_tracks"] = recents[:max_items]
         self.save()
 
-    def get_recent_tracks(self) -> list:
-        return list(self.config.get("recent_tracks", []))
-
     def get_theme_color_for_image(self, image_path: str, mode: str | None = "normal"):
         if not image_path:
             return None
@@ -428,11 +435,13 @@ class ConfigManager:
 
 
 _global_config_instance: Optional[ConfigManager] = None
+_config_singleton_lock = threading.RLock()
 
 
 def get_config_manager() -> ConfigManager:
     """Retorna la instancia global singleton de ConfigManager."""
     global _global_config_instance
-    if _global_config_instance is None:
-        _global_config_instance = ConfigManager()
-    return _global_config_instance
+    with _config_singleton_lock:
+        if _global_config_instance is None:
+            _global_config_instance = ConfigManager()
+        return _global_config_instance

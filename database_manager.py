@@ -7,9 +7,10 @@ import sqlite3
 import threading
 import time
 import unicodedata
+import weakref
 from contextlib import contextmanager
 from logging.handlers import RotatingFileHandler
-from typing import Any, Callable, Dict, Generator, List, Optional
+from typing import Any, Callable, Dict, Generator, List, Optional, Tuple
 
 from config_manager import CONFIG_DIR
 from library_manager import LOADING_METADATA, UNKNOWN_ALBUM, UNKNOWN_ARTIST
@@ -137,7 +138,7 @@ class DatabaseManager:
         """Retorna una conexión SQLite por hilo con Foreign Keys y WAL habilitados."""
         conn = getattr(self._thread_local, "conn", None)
         if conn is None:
-            conn = sqlite3.connect(self.db_path, timeout=30.0)
+            conn = sqlite3.connect(self.db_path, timeout=30.0, check_same_thread=False)
             conn.row_factory = sqlite3.Row
             # Bloqueante 3: PRAGMA foreign_keys = ON en cada nueva conexión
             conn.execute("PRAGMA foreign_keys = ON;")
@@ -153,7 +154,19 @@ class DatabaseManager:
             self._thread_local.conn = conn
             with self._conns_lock:
                 self._open_conns.add(conn)
+            try:
+                weakref.finalize(threading.current_thread(), self._reap_connection, conn)
+            except TypeError:
+                pass
         return conn
+
+    def _reap_connection(self, conn: sqlite3.Connection) -> None:
+        with self._conns_lock:
+            self._open_conns.discard(conn)
+        try:
+            conn.close()
+        except Exception:
+            pass
 
     def _close_thread_connection(self) -> None:
         conn = getattr(self._thread_local, "conn", None)

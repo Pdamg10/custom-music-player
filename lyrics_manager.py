@@ -505,7 +505,7 @@ class LyricsFetcherThread(QThread):
 
         # 3. Si aún no tenemos sincronización, consultar online (LRCLIB)
         # Permite elevar canciones con texto plano a letras sincronizadas si están disponibles
-        if not is_synced and not self.isInterruptionRequested():
+        if not is_synced and not self.force_reload and not self.isInterruptionRequested():
             online_text = fetch_online_lyrics(title, artist, album, duration_sec)
             if online_text:
                 o_lines, o_synced = parse_lrc_content(online_text)

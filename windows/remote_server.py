@@ -2,14 +2,17 @@ from __future__ import annotations
 
 import asyncio
 import io
+import ipaddress
 import json
 import mimetypes
 import os
 import secrets
 import socket
+import sys
 import threading
 import time
 import urllib.parse
+import urllib.request
 from collections import OrderedDict
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
@@ -29,7 +32,8 @@ except ImportError:
     HAS_AIOHTTP = False
 
 try:
-    from zeroconf import IPVersion, ServiceInfo, Zeroconf
+    from zeroconf import IPVersion, ServiceInfo
+    from zeroconf.asyncio import AsyncZeroconf
     HAS_ZEROCONF = True
 except ImportError:
     HAS_ZEROCONF = False
@@ -74,31 +78,75 @@ def compute_canonical_key(artist: str, album: str, title: str) -> str:
     return f"{norm_artist}|{norm_album}|{norm_title}"
 
 
-def get_local_lan_ip() -> str:
-    """Detects the primary LAN IPv4 address without making outbound network traffic."""
-    candidates: List[str] = []
+def _score_lan_ipv4(ip: str, is_default_route: bool = False) -> int:
+    """Prioriza IPs LAN reales (Wi-Fi/Ethernet) sobre adaptadores virtuales (WSL, Hyper-V, VirtualBox, VPN)."""
     try:
-        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        try:
-            s.connect(("10.255.255.255", 1))
-            ip = s.getsockname()[0]
-            if ip and not ip.startswith("127."):
-                return ip
-        finally:
-            s.close()
-    except Exception:
-        pass
+        addr = ipaddress.IPv4Address(ip)
+    except ValueError:
+        return -1000
+    if addr.is_loopback or addr.is_unspecified or addr.is_multicast:
+        return -1000
+    if addr.is_link_local:  # 169.254.0.0/16 (APIPA)
+        return -500
+    # VirtualBox Host-Only suele usar 192.168.56.x
+    if ip.startswith("192.168.56."):
+        return -200
+    # CGNAT / Tailscale (100.64.0.0/10)
+    if addr in ipaddress.IPv4Network("100.64.0.0/10"):
+        return -150 + (40 if is_default_route else 0)
 
+    score = 0
+    if is_default_route:
+        score += 100
+    if ip.startswith("192.168."):
+        score += 60
+    elif ip.startswith("10."):
+        score += 40
+    elif addr in ipaddress.IPv4Network("172.16.0.0/12"):
+        # En Windows 172.16-31 suele ser WSL2 / Hyper-V / Docker salvo que sea la ruta por defecto
+        score += 20 if is_default_route else -50
+    elif addr.is_private:
+        score += 10
+    return score
+
+
+def get_local_lan_ip() -> str:
+    """Detects the primary LAN IPv4 address without sending outbound network packets."""
+    scored: Dict[str, int] = {}
+
+    # 1. Probar ruta por defecto usando destinos unicast (sin tráfico real en UDP connect)
+    for probe_host in ("8.8.8.8", "1.1.1.1"):
+        try:
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            try:
+                s.connect((probe_host, 80))
+                ip = s.getsockname()[0]
+                if ip and not ip.startswith("127."):
+                    sc = _score_lan_ipv4(ip, is_default_route=True)
+                    if sc > scored.get(ip, -10000):
+                        scored[ip] = sc
+                    break
+            finally:
+                s.close()
+        except Exception:
+            continue
+
+    # 2. Recolectar todas las IPs locales asociadas al hostname y filtrar virtuales
     try:
         hostname = socket.gethostname()
         for info in socket.getaddrinfo(hostname, None, socket.AF_INET):
             ip = info[4][0]
             if ip and not ip.startswith("127."):
-                candidates.append(ip)
+                sc = _score_lan_ipv4(ip, is_default_route=False)
+                if sc > scored.get(ip, -10000):
+                    scored[ip] = sc
     except Exception:
         pass
 
-    return candidates[0] if candidates else "127.0.0.1"
+    if not scored:
+        return "127.0.0.1"
+    best_ip = max(scored.items(), key=lambda item: item[1])[0]
+    return best_ip if scored[best_ip] > -500 else "127.0.0.1"
 
 
 def _extract_embedded_artwork(file_path: str) -> Optional[Tuple[bytes, str]]:
@@ -162,17 +210,11 @@ def _read_pc_lyrics(track: Dict[str, Any], db: Any, lang: str = "") -> Dict[str,
         raw_lrc = get_offline_lyrics(file_path)
 
     if not raw_lrc and title:
-        key_base = sanitize_filename(f"{artist}_{title}")
-        for ext in (".lrc", ".txt"):
-            candidate = os.path.join(CACHE_DIR, f"{key_base}{ext}")
-            if os.path.exists(candidate):
-                try:
-                    with open(candidate, "r", encoding="utf-8", errors="ignore") as f:
-                        raw_lrc = f.read()
-                    if raw_lrc:
-                        break
-                except Exception:
-                    pass
+        try:
+            from lyrics_manager import get_cached_lyrics
+            raw_lrc = get_cached_lyrics(title, artist)
+        except Exception:
+            raw_lrc = None
 
     parsed_lines, is_synced = parse_lrc_content(raw_lrc or "")
     lines_payload = [
@@ -229,6 +271,10 @@ class _UDPDiscoveryProtocol(asyncio.DatagramProtocol):
             except Exception:
                 pass
 
+    def error_received(self, exc: Exception) -> None:
+        # En Windows evita que WSAECONNRESET (10054) detenga el transporte UDP
+        pass
+
 
 class RemoteConnectServer(QObject):
     """Spotify-Connect style HTTP + WebSocket + mDNS + UDP LAN server for Custom Music Player."""
@@ -274,10 +320,13 @@ class RemoteConnectServer(QObject):
 
         self._ws_clients: Dict[Any, Dict[str, Any]] = {}
         self._ws_lock = threading.Lock()
+        self._pair_failures: Dict[str, Tuple[int, float]] = {}
+        self._pending_qt_futures: Set[Any] = set()
         self._art_cache: OrderedDict[str, Tuple[bytes, str]] = OrderedDict()
         self._art_cache_max = 64
         self.active_output_device: str = "pc"  # "pc" or connected client device_id
         self._bypass_interceptor: bool = False
+        self._handoff_back_gen: int = 0
 
         self._last_pos_broadcast: float = 0.0
         self._qt_invoke.connect(self._execute_qt_callable, Qt.ConnectionType.QueuedConnection)
@@ -393,6 +442,25 @@ class RemoteConnectServer(QObject):
         except Exception as e:
             print(f"[RemoteServer] Error conectando señales de AudioEngine: {e}")
 
+    def _disconnect_engine_signals(self) -> None:
+        if not self.engine:
+            return
+        for sig, slot in (
+            (self.engine.metadata_changed, self._on_engine_state_changed),
+            (self.engine.playback_status_changed, self._on_engine_state_changed),
+            (self.engine.volume_changed, self._on_engine_state_changed),
+            (self.engine.loop_status_changed, self._on_engine_state_changed),
+            (self.engine.shuffle_status_changed, self._on_engine_state_changed),
+            (self.engine.playlist_updated, self._on_engine_playlist_changed),
+            (self.engine.position_changed, self._on_engine_position_changed),
+        ):
+            try:
+                sig.disconnect(slot)
+            except Exception:
+                pass
+        if getattr(self.engine, "remote_output_interceptor", None) == self._intercept_engine_action:
+            self.engine.remote_output_interceptor = None
+
     def _has_ws_clients(self) -> bool:
         with self._ws_lock:
             return bool(self._ws_clients)
@@ -400,20 +468,14 @@ class RemoteConnectServer(QObject):
     def _on_engine_state_changed(self, *args: Any) -> None:
         if not self._running or not self._loop or not self._has_ws_clients():
             return
-        payload = {
-            "type": "playback_update",
-            "data": self._build_playback_snapshot(include_queue=False),
-        }
-        self._schedule_broadcast(payload)
+        raw_snap = self._read_qt_snapshot_fn(include_queue=False)()
+        self._schedule_snapshot_broadcast("playback_update", raw_snap, include_queue=False)
 
     def _on_engine_playlist_changed(self, *args: Any) -> None:
         if not self._running or not self._loop or not self._has_ws_clients():
             return
-        payload = {
-            "type": "state_snapshot",
-            "data": self._build_playback_snapshot(include_queue=True),
-        }
-        self._schedule_broadcast(payload)
+        raw_snap = self._read_qt_snapshot_fn(include_queue=True)()
+        self._schedule_snapshot_broadcast("state_snapshot", raw_snap, include_queue=True)
 
     def _on_engine_position_changed(self, pos_sec: int, dur_sec: int) -> None:
         if not self._running or not self._loop or not self._has_ws_clients():
@@ -422,11 +484,49 @@ class RemoteConnectServer(QObject):
         if now - self._last_pos_broadcast < 1.0:
             return
         self._last_pos_broadcast = now
-        payload = {
-            "type": "playback_update",
-            "data": self._build_playback_snapshot(include_queue=False),
-        }
-        self._schedule_broadcast(payload)
+        raw_snap = self._read_qt_snapshot_fn(include_queue=False)()
+        self._schedule_snapshot_broadcast("playback_update", raw_snap, include_queue=False)
+
+    def _schedule_snapshot_broadcast(
+        self,
+        msg_type: str,
+        raw_snap: Dict[str, Any],
+        include_queue: bool = False,
+    ) -> None:
+        if not self._loop or not self._running:
+            return
+        with self._ws_lock:
+            if not self._ws_clients:
+                return
+        try:
+            asyncio.run_coroutine_threadsafe(
+                self._broadcast_snapshot(msg_type, raw_snap, include_queue=include_queue),
+                self._loop,
+            )
+        except Exception:
+            pass
+
+    async def _broadcast_snapshot(
+        self,
+        msg_type: str,
+        raw_snap: Dict[str, Any],
+        include_queue: bool = False,
+    ) -> None:
+        with self._ws_lock:
+            clients = list(self._ws_clients.items())
+        dead: List[Any] = []
+        for ws, meta in clients:
+            tok = str(meta.get("token") or "")
+            snap = self._finalize_playback_snapshot(raw_snap, include_queue=include_queue, token=tok)
+            try:
+                await ws.send_json({"type": msg_type, "data": snap})
+            except Exception:
+                dead.append(ws)
+        if dead:
+            with self._ws_lock:
+                for ws in dead:
+                    self._ws_clients.pop(ws, None)
+            self._emit_clients_changed()
 
     def _schedule_broadcast(self, message: Dict[str, Any]) -> None:
         if not self._loop or not self._running:
@@ -461,6 +561,30 @@ class RemoteConnectServer(QObject):
             raise box["error"]
         return box["result"]
 
+    async def _run_on_qt_thread_async(self, fn: Callable[[], Any], wait_timeout: float = 3.0) -> Any:
+        """Non-blocking asyncio bridge to run a callable on the Qt GUI thread without stalling aiohttp or deadlocking shutdown."""
+        if threading.current_thread() is threading.main_thread():
+            return fn()
+
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future = loop.create_future()
+        self._pending_qt_futures.add(fut)
+
+        def _wrapper() -> None:
+            try:
+                res = fn()
+                if not loop.is_closed() and not fut.done():
+                    loop.call_soon_threadsafe(lambda r=res: fut.set_result(r) if not fut.done() else None)
+            except Exception as exc:
+                if not loop.is_closed() and not fut.done():
+                    loop.call_soon_threadsafe(lambda e=exc: fut.set_exception(e) if not fut.done() else None)
+
+        self._qt_invoke.emit(_wrapper)
+        try:
+            return await asyncio.wait_for(fut, timeout=wait_timeout)
+        finally:
+            self._pending_qt_futures.discard(fut)
+
     def _post_on_qt_thread(self, fn: Callable[[], Any]) -> None:
         self._qt_invoke.emit(fn)
 
@@ -488,6 +612,7 @@ class RemoteConnectServer(QObject):
         if not self._running:
             return
         self._running = False
+        self._disconnect_engine_signals()
         if self._loop and self._loop.is_running():
             fut = asyncio.run_coroutine_threadsafe(self._async_stop(), self._loop)
             try:
@@ -572,16 +697,20 @@ class RemoteConnectServer(QObject):
         # Start UDP Broadcast Discovery responder
         await self._start_udp_discovery()
 
-        # Start mDNS/Zeroconf advertisement
-        self._start_zeroconf()
+        # Start mDNS/Zeroconf advertisement (async para no bloquear el event loop)
+        await self._start_zeroconf()
 
         lan_ip = self.get_lan_ip()
         print(f"[RemoteServer] Activo en http://{lan_ip}:{self.port} (UDP:{UDP_DISCOVERY_PORT}, mDNS={'ON' if self._zeroconf else 'OFF'})")
         self.status_changed.emit(True, f"http://{lan_ip}:{self.port}")
 
     async def _async_stop(self) -> None:
+        for fut in list(self._pending_qt_futures):
+            if not fut.done():
+                fut.cancel()
+        self._pending_qt_futures.clear()
         await self._close_all_ws()
-        self._stop_zeroconf()
+        await self._stop_zeroconf()
         if self._udp_transport:
             try:
                 self._udp_transport.close()
@@ -597,6 +726,7 @@ class RemoteConnectServer(QObject):
 
     async def _start_udp_discovery(self) -> None:
         assert self._loop is not None
+        sock = None
         try:
             sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -606,6 +736,11 @@ class RemoteConnectServer(QObject):
                 except Exception:
                     pass
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+            if sys.platform == "win32" and hasattr(socket, "SIO_UDP_CONNRESET"):
+                try:
+                    sock.ioctl(socket.SIO_UDP_CONNRESET, False)
+                except Exception:
+                    pass
             sock.bind(("0.0.0.0", UDP_DISCOVERY_PORT))
 
             def _announce_bytes() -> bytes:
@@ -624,13 +759,20 @@ class RemoteConnectServer(QObject):
                 lambda: _UDPDiscoveryProtocol(_announce_bytes),
                 sock=sock,
             )
+            sock = None
             self._udp_transport = transport  # type: ignore[assignment]
         except Exception as e:
+            if sock is not None:
+                try:
+                    sock.close()
+                except Exception:
+                    pass
             print(f"[RemoteServer] Aviso: UDP discovery no disponible en :{UDP_DISCOVERY_PORT}: {e}")
 
-    def _start_zeroconf(self) -> None:
+    async def _start_zeroconf(self) -> None:
         if not HAS_ZEROCONF:
             return
+        azc = None
         try:
             lan_ip = self.get_lan_ip()
             safe_name = "".join(c if c.isalnum() or c in "-_ " else "" for c in self.pc_name).strip() or "CustomMusicPlayer"
@@ -648,19 +790,24 @@ class RemoteConnectServer(QObject):
                     b"host": lan_ip.encode("utf-8"),
                 },
             )
-            zc = Zeroconf(ip_version=IPVersion.V4Only)
-            zc.register_service(info)
-            self._zeroconf = zc
+            azc = AsyncZeroconf(ip_version=IPVersion.V4Only)
+            await azc.async_register_service(info)
+            self._zeroconf = azc
             self._zc_info = info
         except Exception as e:
+            if azc is not None:
+                try:
+                    await azc.async_close()
+                except Exception:
+                    pass
             print(f"[RemoteServer] Aviso: Zeroconf mDNS no pudo registrarse: {e}")
 
-    def _stop_zeroconf(self) -> None:
+    async def _stop_zeroconf(self) -> None:
         if self._zeroconf:
             try:
                 if self._zc_info:
-                    self._zeroconf.unregister_service(self._zc_info)
-                self._zeroconf.close()
+                    await self._zeroconf.async_unregister_service(self._zc_info)
+                await self._zeroconf.async_close()
             except Exception:
                 pass
             self._zeroconf = None
@@ -722,7 +869,25 @@ class RemoteConnectServer(QObject):
             track.get("file_path", ""),
         )
 
-    def _serialize_track(self, track: Dict[str, Any], index: int = -1, token: str = "") -> Dict[str, Any]:
+    def _get_favorites_set(self) -> Set[Tuple[str, str]]:
+        """Construye un set O(1) de favoritos (title_lower, artist_lower) para serialización masiva."""
+        try:
+            favs = self.config.get("favorites", []) or []
+            return {
+                (str(f.get("title") or "").strip().lower(), str(f.get("artist") or "").strip().lower())
+                for f in favs
+                if isinstance(f, dict)
+            }
+        except Exception:
+            return set()
+
+    def _serialize_track(
+        self,
+        track: Dict[str, Any],
+        index: int = -1,
+        token: str = "",
+        favorites_set: Optional[Set[Tuple[str, str]]] = None,
+    ) -> Dict[str, Any]:
         tid = self._ensure_track_id(track)
         title = track.get("title") or "Sin título"
         artist = track.get("artist") or "Artista desconocido"
@@ -731,11 +896,15 @@ class RemoteConnectServer(QObject):
         dur_sec = int(track.get("length_sec") or track.get("duration_sec") or 0)
         is_fav = False
         try:
-            is_fav = bool(self.config.is_favorite(title, artist))
+            if favorites_set is not None:
+                is_fav = (title.strip().lower(), artist.strip().lower()) in favorites_set
+            else:
+                is_fav = bool(self.config.is_favorite(title, artist))
         except Exception:
             pass
 
-        q_tok = f"?token={urllib.parse.quote(token)}" if token else ""
+        q_tok = f"?token={urllib.parse.quote(token, safe='')}" if token else ""
+        q_tid = urllib.parse.quote(tid, safe="")
         return {
             "track_id": tid,
             "canonical_key": ckey,
@@ -748,19 +917,19 @@ class RemoteConnectServer(QObject):
             "play_count": int(track.get("play_count") or 0),
             "is_online_stream": bool(track.get("is_online_stream") or str(track.get("file_path", "")).startswith("http")),
             "source_url": track.get("source_url") or (track.get("file_path") if str(track.get("file_path", "")).startswith("http") else ""),
-            "stream_path": f"/api/stream/{urllib.parse.quote(tid)}{q_tok}",
-            "art_path": f"/api/art/{urllib.parse.quote(tid)}{q_tok}",
-            "lyrics_path": f"/api/lyrics/{urllib.parse.quote(tid)}{q_tok}",
+            "stream_path": f"/api/stream/{q_tid}{q_tok}",
+            "art_path": f"/api/art/{q_tid}{q_tok}",
+            "lyrics_path": f"/api/lyrics/{q_tid}{q_tok}",
             "bitrate_kbps": int(track.get("bitrate_kbps") or 0),
             "sample_rate": int(track.get("sample_rate") or 0),
             "audio_quality_tier": str(track.get("audio_quality_tier") or ""),
         }
 
     def _get_all_known_tracks_map(self) -> Dict[str, Dict[str, Any]]:
-        """Builds a map track_id -> track dict from active playlist + SQLite DB."""
+        """Builds a map track_id -> track dict from active playlist + SQLite DB (sin os.stat masivo)."""
         tracks_map: Dict[str, Dict[str, Any]] = {}
         try:
-            for db_t in self.db.get_all_tracks(sort_by="recent"):
+            for db_t in self.db.get_all_tracks(sort_by="none"):
                 tid = db_t.get("track_id")
                 if tid:
                     tracks_map[tid] = dict(db_t)
@@ -784,6 +953,10 @@ class RemoteConnectServer(QObject):
                 out = dict(t)
                 out["track_id"] = track_id
                 return out
+        # Búsqueda O(1) directa en SQLite por PK antes de escanear toda la biblioteca
+        db_row = self.db.get_track_by_id(track_id)
+        if db_row:
+            return db_row
         return self._get_all_known_tracks_map().get(track_id)
 
     def _find_playlist_index_by_track_id(self, track_id: str) -> int:
@@ -822,15 +995,62 @@ class RemoteConnectServer(QObject):
                     return idx
         return -1
 
-    def _build_playback_snapshot(self, include_queue: bool = True, token: str = "") -> Dict[str, Any]:
-        from PyQt6.QtMultimedia import QMediaPlayer
+    def _finalize_playback_snapshot(
+        self,
+        snap: Optional[Dict[str, Any]],
+        include_queue: bool = True,
+        token: str = "",
+    ) -> Dict[str, Any]:
+        if not isinstance(snap, dict):
+            return {
+                "status": "Stopped",
+                "is_playing": False,
+                "position_ms": 0,
+                "duration_ms": 0,
+                "volume": 1.0,
+                "shuffle": False,
+                "repeat_mode": "none",
+                "current_index": -1,
+                "queue_length": 0,
+                "pc_name": self.pc_name,
+                "server_id": self.server_id,
+                "active_output": self.active_output_device,
+                "timestamp_ms": int(time.time() * 1000),
+                "track": None,
+                "queue": [],
+            }
+        out = dict(snap)
+        fav_set = self._get_favorites_set()
+        curr_raw = out.pop("current_track", None)
+        playlist_raw = out.pop("playlist", None)
 
+        out["pc_name"] = self.pc_name
+        out["server_id"] = self.server_id
+        out["active_output"] = self.active_output_device
+        out["timestamp_ms"] = int(time.time() * 1000)
+        out["track"] = (
+            self._serialize_track(curr_raw, index=out["current_index"], token=token, favorites_set=fav_set)
+            if curr_raw
+            else None
+        )
+
+        if include_queue and playlist_raw is not None:
+            total = len(playlist_raw)
+            curr_idx = max(0, out["current_index"])
+            if total <= 300:
+                start_i, end_i = 0, total
+            else:
+                start_i = max(0, curr_idx - 50)
+                end_i = min(total, start_i + 300)
+            out["queue"] = [
+                self._serialize_track(playlist_raw[i], index=i, token=token, favorites_set=fav_set)
+                for i in range(start_i, end_i)
+            ]
+        return out
+
+    def _read_qt_snapshot_fn(self, include_queue: bool) -> Callable[[], Dict[str, Any]]:
         def _read_qt() -> Dict[str, Any]:
-            state = self.engine.player.playbackState()
-            status_str = {
-                QMediaPlayer.PlaybackState.PlayingState: "Playing",
-                QMediaPlayer.PlaybackState.PausedState: "Paused",
-            }.get(state, "Stopped")
+            status_str = self.engine.get_playback_status()
             pos_ms = max(0, int(self.engine.player.position()))
             dur_ms = max(0, int(self.engine.player.duration()))
             vol = float(self.engine.audio_output.volume())
@@ -856,30 +1076,31 @@ class RemoteConnectServer(QObject):
                 "playlist": playlist if include_queue else None,
                 "queue_length": len(playlist),
             }
+        return _read_qt
 
-        snap = self._run_on_qt_thread(_read_qt)
-        curr_raw = snap.pop("current_track")
-        playlist_raw = snap.pop("playlist")
+    def _build_playback_snapshot(self, include_queue: bool = True, token: str = "") -> Dict[str, Any]:
+        snap = self._run_on_qt_thread(self._read_qt_snapshot_fn(include_queue))
+        return self._finalize_playback_snapshot(snap, include_queue=include_queue, token=token)
 
-        snap["pc_name"] = self.pc_name
-        snap["server_id"] = self.server_id
-        snap["timestamp_ms"] = int(time.time() * 1000)
-        snap["track"] = self._serialize_track(curr_raw, index=snap["current_index"], token=token) if curr_raw else None
+    async def _build_playback_snapshot_async(self, include_queue: bool = True, token: str = "") -> Dict[str, Any]:
+        try:
+            snap = await self._run_on_qt_thread_async(self._read_qt_snapshot_fn(include_queue))
+        except Exception:
+            snap = None
+        return self._finalize_playback_snapshot(snap, include_queue=include_queue, token=token)
 
-        if include_queue and playlist_raw is not None:
-            # Cap inline WS queue snapshot to 300 items around current index to keep WS frames snappy
-            total = len(playlist_raw)
-            curr_idx = max(0, snap["current_index"])
-            if total <= 300:
-                start_i, end_i = 0, total
-            else:
-                start_i = max(0, curr_idx - 50)
-                end_i = min(total, start_i + 300)
-            snap["queue"] = [
-                self._serialize_track(playlist_raw[i], index=i, token=token)
-                for i in range(start_i, end_i)
-            ]
-        return snap
+    def _resolve_request_host(self, request: Any) -> str:
+        """Usa la IP real que el cliente ya alcanzó cuando es IPv4 LAN válida; evita redirigir a adaptadores virtuales."""
+        raw_host = str(getattr(request, "host", "") or "").strip()
+        if raw_host:
+            host_only = raw_host.split(":")[0].strip("[]")
+            try:
+                addr = ipaddress.IPv4Address(host_only)
+                if not addr.is_loopback and not addr.is_unspecified:
+                    return host_only
+            except ValueError:
+                pass
+        return self.get_lan_ip()
 
     # ------------------------------------------------------------------
     # REST Handlers
@@ -889,7 +1110,7 @@ class RemoteConnectServer(QObject):
             {
                 "name": self.pc_name,
                 "server_id": self.server_id,
-                "host": self.get_lan_ip(),
+                "host": self._resolve_request_host(request),
                 "port": self.port,
                 "version": PROTOCOL_VERSION,
                 "paired_count": len(self.get_paired_devices()),
@@ -897,6 +1118,13 @@ class RemoteConnectServer(QObject):
         )
 
     async def _handle_pair(self, request: Any) -> Any:
+        remote_ip = request.remote or "unknown"
+        now = time.monotonic()
+        fails, blocked_until = self._pair_failures.get(remote_ip, (0, 0.0))
+        if now < blocked_until:
+            retry_after = max(1, int(blocked_until - now))
+            return web.json_response({"error": "too_many_attempts", "retry_after": retry_after}, status=429)
+
         try:
             body = await request.json()
         except Exception:
@@ -907,8 +1135,14 @@ class RemoteConnectServer(QObject):
         device_id = str(body.get("device_id") or secrets.token_hex(8)).strip()[:64]
 
         if not pin or not secrets.compare_digest(pin, self.pin):
+            fails += 1
+            if fails >= 5:
+                self._pair_failures[remote_ip] = (0, now + 60.0)
+            else:
+                self._pair_failures[remote_ip] = (fails, 0.0)
             return web.json_response({"error": "invalid_pin"}, status=403)
 
+        self._pair_failures.pop(remote_ip, None)
         token = secrets.token_hex(32)
         devices = self.get_paired_devices()
         # Replace old token for the same device_id to avoid accumulating stale entries
@@ -922,7 +1156,7 @@ class RemoteConnectServer(QObject):
             "paired_at": int(time.time()),
             "last_seen": int(time.time()),
         }
-        self._run_on_qt_thread(lambda: self.config.set("remote_paired_devices", devices))
+        await self._run_on_qt_thread_async(lambda: self.config.set("remote_paired_devices", devices))
 
         return web.json_response(
             {
@@ -930,7 +1164,7 @@ class RemoteConnectServer(QObject):
                 "token": token,
                 "pc_name": self.pc_name,
                 "server_id": self.server_id,
-                "host": self.get_lan_ip(),
+                "host": self._resolve_request_host(request),
                 "port": self.port,
                 "version": PROTOCOL_VERSION,
             }
@@ -938,16 +1172,20 @@ class RemoteConnectServer(QObject):
 
     async def _handle_state(self, request: Any) -> Any:
         token = self._extract_token(request)
-        snap = self._build_playback_snapshot(include_queue=True, token=token)
+        snap = await self._build_playback_snapshot_async(include_queue=True, token=token)
         return web.json_response(snap)
 
     async def _handle_library(self, request: Any) -> Any:
         token = self._extract_token(request)
         query = (request.query.get("q") or "").strip().lower()
-        limit = min(5000, max(1, int(request.query.get("limit", "2000") or "2000")))
-        offset = max(0, int(request.query.get("offset", "0") or "0"))
+        try:
+            limit = min(5000, max(1, int(request.query.get("limit", "2000") or "2000")))
+            offset = max(0, int(request.query.get("offset", "0") or "0"))
+        except ValueError:
+            return web.json_response({"error": "invalid_pagination"}, status=400)
 
-        playlist = list(self._run_on_qt_thread(lambda: list(getattr(self.engine, "playlist", []) or [])))
+        playlist = list(await self._run_on_qt_thread_async(lambda: list(getattr(self.engine, "playlist", []) or [])) or [])
+        fav_set = self._get_favorites_set()
         seen_ids: Set[str] = set()
         items: List[Dict[str, Any]] = []
 
@@ -956,16 +1194,17 @@ class RemoteConnectServer(QObject):
             if tid in seen_ids:
                 continue
             seen_ids.add(tid)
-            ser = self._serialize_track(track, index=idx, token=token)
+            ser = self._serialize_track(track, index=idx, token=token, favorites_set=fav_set)
             if query:
                 hay = f"{ser['title']} {ser['artist']} {ser['album']}".lower()
                 if query not in hay:
                     continue
             items.append(ser)
 
-        # Include extra DB tracks that might not be in the active folder playlist
+        # Include extra DB tracks off the aiohttp event loop
         try:
-            for db_t in self.db.get_all_tracks(sort_by="recent"):
+            db_tracks = await asyncio.to_thread(self.db.get_all_tracks, "none")
+            for db_t in db_tracks:
                 tid = db_t.get("track_id") or ""
                 if not tid or tid in seen_ids:
                     continue
@@ -973,7 +1212,7 @@ class RemoteConnectServer(QObject):
                 if fp and not fp.startswith("http") and not os.path.exists(fp):
                     continue
                 seen_ids.add(tid)
-                ser = self._serialize_track(db_t, index=-1, token=token)
+                ser = self._serialize_track(db_t, index=-1, token=token, favorites_set=fav_set)
                 if query:
                     hay = f"{ser['title']} {ser['artist']} {ser['album']}".lower()
                     if query not in hay:
@@ -994,20 +1233,29 @@ class RemoteConnectServer(QObject):
 
     async def _handle_playlists(self, request: Any) -> Any:
         token = self._extract_token(request)
-        summaries = self.db.get_playlists_summary()
-        result: List[Dict[str, Any]] = []
-        for pl in summaries:
-            pid = pl["id"]
-            tracks = self.db.get_playlist_tracks(pid)
-            result.append(
-                {
-                    "id": pid,
-                    "name": pl["name"],
-                    "track_count": len(tracks),
-                    "updated_at": pl.get("updated_at", 0),
-                    "tracks": [self._serialize_track(t, index=i, token=token) for i, t in enumerate(tracks)],
-                }
-            )
+        fav_set = self._get_favorites_set()
+
+        def _load_playlists() -> List[Dict[str, Any]]:
+            summaries = self.db.get_playlists_summary()
+            out: List[Dict[str, Any]] = []
+            for pl in summaries:
+                pid = pl["id"]
+                tracks = self.db.get_playlist_tracks(pid)
+                out.append(
+                    {
+                        "id": pid,
+                        "name": pl["name"],
+                        "track_count": len(tracks),
+                        "updated_at": pl.get("updated_at", 0),
+                        "tracks": [
+                            self._serialize_track(t, index=i, token=token, favorites_set=fav_set)
+                            for i, t in enumerate(tracks)
+                        ],
+                    }
+                )
+            return out
+
+        result = await asyncio.to_thread(_load_playlists)
         return web.json_response({"playlists": result})
 
     async def _handle_playlist_detail(self, request: Any) -> Any:
@@ -1017,16 +1265,21 @@ class RemoteConnectServer(QObject):
         except ValueError:
             return web.json_response({"error": "invalid_playlist_id"}, status=400)
 
-        pl = self.db.get_playlist(pid)
+        fav_set = self._get_favorites_set()
+        pl, tracks = await asyncio.to_thread(
+            lambda: (self.db.get_playlist(pid), self.db.get_playlist_tracks(pid))
+        )
         if not pl:
             return web.json_response({"error": "not_found"}, status=404)
-        tracks = self.db.get_playlist_tracks(pid)
         return web.json_response(
             {
                 "id": pl["id"],
                 "name": pl["name"],
                 "updated_at": pl.get("updated_at", 0),
-                "tracks": [self._serialize_track(t, index=i, token=token) for i, t in enumerate(tracks)],
+                "tracks": [
+                    self._serialize_track(t, index=i, token=token, favorites_set=fav_set)
+                    for i, t in enumerate(tracks)
+                ],
             }
         )
 
@@ -1038,7 +1291,7 @@ class RemoteConnectServer(QObject):
         name = str(body.get("name") or "").strip()
         if not name:
             return web.json_response({"error": "name_required"}, status=400)
-        pid = self.db.create_playlist(name)
+        pid = await asyncio.to_thread(self.db.create_playlist, name)
         if pid is None:
             return web.json_response({"error": "could_not_create"}, status=409)
         return web.json_response({"ok": True, "id": pid, "name": name})
@@ -1080,7 +1333,7 @@ class RemoteConnectServer(QObject):
             if not val:
                 continue
             if val.startswith("file://"):
-                val = urllib.parse.unquote(val[7:])
+                val = urllib.request.url2pathname(urllib.parse.urlparse(val).path)
             if val.startswith("http://") or val.startswith("https://"):
                 raise web.HTTPFound(location=val)
             if os.path.exists(val) and os.path.isfile(val):
@@ -1177,59 +1430,63 @@ class RemoteConnectServer(QObject):
             )
             return merged_list
 
-        merged_favorites = self._run_on_qt_thread(_merge_favorites)
+        merged_favorites = await self._run_on_qt_thread_async(_merge_favorites)
 
-        # 2. Merge Playlists (SQLite)
-        existing_pls = {pl["name"].strip().lower(): pl for pl in self.db.get_playlists_summary()}
-        for in_pl in incoming_playlists:
-            if not isinstance(in_pl, dict):
-                continue
-            name = str(in_pl.get("name") or "").strip()
-            if not name:
-                continue
-            pl_rec = existing_pls.get(name.lower())
-            if pl_rec is None:
-                new_id = self.db.create_playlist(name)
-                if new_id is not None:
-                    pl_rec = {"id": new_id, "name": name}
-                    existing_pls[name.lower()] = pl_rec
-            if pl_rec is not None:
-                pid = pl_rec["id"]
-                for in_t in (in_pl.get("tracks") or []):
-                    if not isinstance(in_t, dict):
-                        continue
-                    ck = str(
-                        in_t.get("canonical_key")
-                        or compute_canonical_key(in_t.get("artist", ""), in_t.get("album", ""), in_t.get("title", ""))
-                    ).strip().lower()
-                    pc_t = ckey_to_pc_track.get(ck)
-                    if pc_t and pc_t.get("track_id"):
-                        self.db.add_track_to_playlist(pid, pc_t["track_id"])
+        # 2. Merge Playlists (SQLite) off the aiohttp event loop
+        def _merge_playlists_db() -> List[Dict[str, Any]]:
+            existing_pls = {pl["name"].strip().lower(): pl for pl in self.db.get_playlists_summary()}
+            for in_pl in incoming_playlists:
+                if not isinstance(in_pl, dict):
+                    continue
+                name = str(in_pl.get("name") or "").strip()
+                if not name:
+                    continue
+                pl_rec = existing_pls.get(name.lower())
+                if pl_rec is None:
+                    new_id = self.db.create_playlist(name)
+                    if new_id is not None:
+                        pl_rec = {"id": new_id, "name": name}
+                        existing_pls[name.lower()] = pl_rec
+                if pl_rec is not None:
+                    pid = pl_rec["id"]
+                    for in_t in (in_pl.get("tracks") or []):
+                        if not isinstance(in_t, dict):
+                            continue
+                        ck = str(
+                            in_t.get("canonical_key")
+                            or compute_canonical_key(in_t.get("artist", ""), in_t.get("album", ""), in_t.get("title", ""))
+                        ).strip().lower()
+                        pc_t = ckey_to_pc_track.get(ck)
+                        if pc_t and pc_t.get("track_id"):
+                            # Pasar el dict completo track_meta (add_track_to_playlist espera Dict, no str)
+                            self.db.add_track_to_playlist(pid, pc_t)
 
-        # Export merged playlists
-        merged_playlists: List[Dict[str, Any]] = []
-        for pl in self.db.get_playlists_summary():
-            tracks = self.db.get_playlist_tracks(pl["id"])
-            merged_playlists.append(
-                {
-                    "id": pl["id"],
-                    "name": pl["name"],
-                    "updated_at": pl.get("updated_at", 0),
-                    "tracks": [
-                        {
-                            "track_id": t["track_id"],
-                            "canonical_key": compute_canonical_key(t.get("artist", ""), t.get("album", ""), t.get("title", "")),
-                            "title": t.get("title", ""),
-                            "artist": t.get("artist", ""),
-                            "album": t.get("album", ""),
-                            "duration_sec": int(t.get("length_sec") or 0),
-                        }
-                        for t in tracks
-                    ],
-                }
-            )
+            exported: List[Dict[str, Any]] = []
+            for pl in self.db.get_playlists_summary():
+                tracks = self.db.get_playlist_tracks(pl["id"])
+                exported.append(
+                    {
+                        "id": pl["id"],
+                        "name": pl["name"],
+                        "updated_at": pl.get("updated_at", 0),
+                        "tracks": [
+                            {
+                                "track_id": t["track_id"],
+                                "canonical_key": compute_canonical_key(t.get("artist", ""), t.get("album", ""), t.get("title", "")),
+                                "title": t.get("title", ""),
+                                "artist": t.get("artist", ""),
+                                "album": t.get("album", ""),
+                                "duration_sec": int(t.get("length_sec") or 0),
+                            }
+                            for t in tracks
+                        ],
+                    }
+                )
+            return exported
 
-        # 3. Merge Play Stats (non-destructive max merge)
+        merged_playlists = await asyncio.to_thread(_merge_playlists_db)
+
+        # 3. Merge Play Stats (non-destructive max merge + persistir en SQLite)
         merged_stats: Dict[str, Dict[str, int]] = {}
         for ck, t in ckey_to_pc_track.items():
             cnt = int(t.get("play_count") or 0)
@@ -1237,6 +1494,7 @@ class RemoteConnectServer(QObject):
             if cnt > 0 or lp > 0:
                 merged_stats[ck] = {"count": cnt, "last_played": lp}
 
+        db_stat_updates: List[Tuple[str, int, int]] = []
         if isinstance(incoming_stats, dict):
             for raw_ck, stat in incoming_stats.items():
                 if not isinstance(stat, dict):
@@ -1245,10 +1503,15 @@ class RemoteConnectServer(QObject):
                 in_cnt = int(stat.get("count") or 0)
                 in_lp = int(stat.get("last_played") or stat.get("lastPlayed") or 0)
                 prev = merged_stats.get(ck, {"count": 0, "last_played": 0})
-                merged_stats[ck] = {
-                    "count": max(prev["count"], in_cnt),
-                    "last_played": max(prev["last_played"], in_lp),
-                }
+                new_cnt = max(prev["count"], in_cnt)
+                new_lp = max(prev["last_played"], in_lp)
+                merged_stats[ck] = {"count": new_cnt, "last_played": new_lp}
+                pc_t = ckey_to_pc_track.get(ck)
+                if pc_t and pc_t.get("track_id") and (new_cnt > prev["count"] or new_lp > prev["last_played"]):
+                    db_stat_updates.append((pc_t["track_id"], new_cnt, new_lp))
+
+        if db_stat_updates:
+            self.db.enqueue_write(self.db.merge_play_stats_batch, db_stat_updates)
 
         # Refresh expanded UI if open
         def _refresh_ui() -> None:
@@ -1279,29 +1542,77 @@ class RemoteConnectServer(QObject):
             body = await request.json()
         except Exception:
             return web.json_response({"error": "invalid_json"}, status=400)
-        ok, detail = self._execute_handoff_to_pc(body)
+        ok, detail = await self._execute_handoff_to_pc_async(body)
         return web.json_response({"ok": ok, "detail": detail}, status=200 if ok else 404)
 
     async def _handle_handoff_to_phone_http(self, request: Any) -> Any:
         token = self._extract_token(request)
-        payload = self.trigger_handoff_to_phone(token=token)
+        payload = await self.trigger_handoff_to_phone_async(token=token, emit_ws=True)
         return web.json_response({"ok": True, "handoff": payload})
+
+    def _pause_local_engine(self) -> None:
+        """Pausa la reproducción local en la PC sin disparar el interceptor remoto."""
+        def _do_pause() -> None:
+            self._bypass_interceptor = True
+            try:
+                self.engine.pause()
+            finally:
+                self._bypass_interceptor = False
+
+        self._post_on_qt_thread(_do_pause)
+
+    def _resume_local_engine(self) -> None:
+        """Reanuda la reproducción local en la PC sin disparar el interceptor remoto."""
+        def _do_resume() -> None:
+            if self.active_output_device != "pc":
+                return
+            self._bypass_interceptor = True
+            try:
+                if self.engine.get_playback_status() != "Playing" and getattr(self.engine, "current_track", None):
+                    self.engine.play_pause()
+            finally:
+                self._bypass_interceptor = False
+
+        self._post_on_qt_thread(_do_resume)
 
     def set_active_output_device(self, target_device_id: str, send_handoff: bool = False) -> None:
         """Switches active playback output between 'pc' and a connected mobile device_id."""
+        prev_target = self.active_output_device
         target = (target_device_id or "pc").strip()
         if target != "pc":
             clients = self.get_connected_clients()
             if not any(c.get("device_id") == target for c in clients):
                 target = "pc"
-        self.active_output_device = target
-        self.active_output_changed.emit(target)
+
         if target != "pc":
-            self._post_on_qt_thread(lambda: self.engine.pause())
             if send_handoff:
-                self.trigger_handoff_to_phone(target_device_id=target)
+                # Lee el estado real antes de pausar, pausa la PC con bypass y envía handoff al teléfono
+                self.trigger_handoff_to_phone(target_device_id=target, emit_ws=True, force_play=True)
+            else:
+                self.active_output_device = target
+                self.active_output_changed.emit(target)
+                self._pause_local_engine()
         else:
-            self._schedule_broadcast({"type": "output_device_changed", "data": {"active_output": "pc"}})
+            self.active_output_device = "pc"
+            self.active_output_changed.emit("pc")
+            self._schedule_broadcast(
+                {
+                    "type": "output_device_changed",
+                    "data": {"active_output": "pc", "request_handoff": bool(prev_target != "pc" and send_handoff)},
+                }
+            )
+            if prev_target != "pc" and send_handoff:
+                self._handoff_back_gen += 1
+                gen = self._handoff_back_gen
+                self._schedule_send_to_device(prev_target, {"type": "request_handoff_to_pc"})
+
+                def _schedule_fallback() -> None:
+                    def _fallback_resume() -> None:
+                        if self._handoff_back_gen == gen and self.active_output_device == "pc":
+                            self._resume_local_engine()
+                    QTimer.singleShot(900, _fallback_resume)
+
+                self._post_on_qt_thread(_schedule_fallback)
 
     def _intercept_engine_action(self, action: str, payload: Dict[str, Any]) -> bool:
         """Intercepts PC UI playback actions when active output is set to a connected phone/tablet."""
@@ -1368,28 +1679,41 @@ class RemoteConnectServer(QObject):
             except Exception:
                 pass
 
-    def trigger_handoff_to_phone(self, token: str = "", target_device_id: str = "") -> Dict[str, Any]:
-        """Pauses PC playback and sends exact-position handoff payload to the connected phone/tablet."""
+    def _resolve_handoff_target(self, token: str = "", target_device_id: str = "") -> Tuple[str, str]:
+        if token and not target_device_id:
+            with self._ws_lock:
+                for meta in self._ws_clients.values():
+                    if meta.get("token") == token:
+                        target_device_id = meta.get("device_id", "")
+                        break
+            if not target_device_id:
+                target_device_id = (self.get_paired_devices().get(token) or {}).get("device_id", "")
         if not token and target_device_id:
             with self._ws_lock:
                 for meta in self._ws_clients.values():
                     if meta.get("device_id") == target_device_id:
                         token = meta.get("token", "")
                         break
-        if not token:
+        if not token and not target_device_id:
             with self._ws_lock:
                 for meta in self._ws_clients.values():
                     token = meta.get("token", "")
-                    if not target_device_id:
-                        target_device_id = meta.get("device_id", "")
+                    target_device_id = meta.get("device_id", "")
                     break
+        return token, target_device_id
 
-        snap = self._build_playback_snapshot(include_queue=True, token=token)
-        was_playing = bool(snap.get("is_playing"))
-        self._post_on_qt_thread(lambda: self.engine.pause())
+    def _finish_handoff_to_phone(
+        self,
+        snap: Dict[str, Any],
+        target_device_id: str,
+        emit_ws: bool = True,
+        force_play: bool = False,
+    ) -> Dict[str, Any]:
+        was_playing = bool(snap.get("is_playing")) or (bool(force_play) and snap.get("track") is not None)
         if target_device_id:
             self.active_output_device = target_device_id
             self.active_output_changed.emit(target_device_id)
+        self._pause_local_engine()
         handoff = {
             "track": snap.get("track"),
             "queue": snap.get("queue", []),
@@ -1398,14 +1722,35 @@ class RemoteConnectServer(QObject):
             "was_playing": was_playing,
             "pc_name": self.pc_name,
         }
-        if target_device_id:
+        # Nunca hacer broadcast del token secreto de un cliente a todos los clientes WS
+        if emit_ws and target_device_id:
             self._schedule_send_to_device(target_device_id, {"type": "handoff_to_phone", "data": handoff})
-        else:
-            self._schedule_broadcast({"type": "handoff_to_phone", "data": handoff})
         return handoff
 
-    def _execute_handoff_to_pc(self, payload: Dict[str, Any]) -> Tuple[bool, str]:
-        """Receives playback handoff from phone, switches output back to PC, and seeks to position_ms."""
+    def trigger_handoff_to_phone(
+        self,
+        token: str = "",
+        target_device_id: str = "",
+        emit_ws: bool = True,
+        force_play: bool = False,
+    ) -> Dict[str, Any]:
+        """Pauses PC playback and sends exact-position handoff payload to the connected phone/tablet."""
+        token, target_device_id = self._resolve_handoff_target(token, target_device_id)
+        snap = self._build_playback_snapshot(include_queue=True, token=token)
+        return self._finish_handoff_to_phone(snap, target_device_id, emit_ws=emit_ws, force_play=force_play)
+
+    async def trigger_handoff_to_phone_async(
+        self,
+        token: str = "",
+        target_device_id: str = "",
+        emit_ws: bool = True,
+        force_play: bool = False,
+    ) -> Dict[str, Any]:
+        token, target_device_id = self._resolve_handoff_target(token, target_device_id)
+        snap = await self._build_playback_snapshot_async(include_queue=True, token=token)
+        return self._finish_handoff_to_phone(snap, target_device_id, emit_ws=emit_ws, force_play=force_play)
+
+    def _make_handoff_to_pc_fn(self, payload: Dict[str, Any]) -> Callable[[], Tuple[bool, str]]:
         track_id = str(payload.get("track_id") or "").strip()
         canonical_key = str(payload.get("canonical_key") or "").strip()
         title = str(payload.get("title") or "").strip()
@@ -1416,6 +1761,7 @@ class RemoteConnectServer(QObject):
         auto_play = bool(payload.get("auto_play", True))
 
         def _apply() -> Tuple[bool, str]:
+            self._handoff_back_gen += 1
             self.active_output_device = "pc"
             self.active_output_changed.emit("pc")
             self._bypass_interceptor = True
@@ -1434,7 +1780,14 @@ class RemoteConnectServer(QObject):
                         QTimer.singleShot(250, lambda: self.engine.player.setPosition(position_ms))
                     return True, f"matched_local_index:{idx}"
 
-                # If phone/tablet passed a direct HTTP stream URL (e.g. its LocalMediaServer or online stream), play it directly on PC!
+                # Fallback: buscar en la biblioteca SQLite si la pista no está en la cola activa
+                db_track = self._find_track_by_id(track_id) if track_id else None
+                if db_track and db_track.get("file_path") and os.path.exists(str(db_track.get("file_path"))):
+                    self.engine.add_track(db_track, play_now=auto_play)
+                    if position_ms > 0:
+                        QTimer.singleShot(350, lambda: self.engine.player.setPosition(position_ms))
+                    return True, "matched_db_track"
+
                 if source_url.startswith("http://") or source_url.startswith("https://"):
                     meta = {
                         "title": title or "Stream desde Teléfono",
@@ -1453,7 +1806,14 @@ class RemoteConnectServer(QObject):
             finally:
                 self._bypass_interceptor = False
 
-        return self._run_on_qt_thread(_apply)
+        return _apply
+
+    async def _execute_handoff_to_pc_async(self, payload: Dict[str, Any]) -> Tuple[bool, str]:
+        try:
+            res = await self._run_on_qt_thread_async(self._make_handoff_to_pc_fn(payload))
+        except asyncio.TimeoutError:
+            return False, "qt_timeout"
+        return res if isinstance(res, tuple) else (False, "qt_timeout")
 
     # ------------------------------------------------------------------
     # WebSocket Handler & Command Execution
@@ -1492,7 +1852,7 @@ class RemoteConnectServer(QObject):
 
         try:
             # Send full initial state snapshot
-            snap = self._build_playback_snapshot(include_queue=True, token=token)
+            snap = await self._build_playback_snapshot_async(include_queue=True, token=token)
             await ws.send_json({"type": "state_snapshot", "data": snap})
 
             async for msg in ws:
@@ -1529,12 +1889,12 @@ class RemoteConnectServer(QObject):
             return
 
         if msg_type == "get_state":
-            snap = self._build_playback_snapshot(include_queue=True, token=token)
+            snap = await self._build_playback_snapshot_async(include_queue=True, token=token)
             await ws.send_json({"type": "state_snapshot", "data": snap})
             return
 
         if msg_type == "handoff_to_pc":
-            ok, detail = self._execute_handoff_to_pc(data.get("data") or data)
+            ok, detail = await self._execute_handoff_to_pc_async(data.get("data") or data)
             await ws.send_json({"type": "handoff_ack", "ok": ok, "detail": detail})
             return
 
@@ -1542,7 +1902,7 @@ class RemoteConnectServer(QObject):
             dev_id = ""
             with self._ws_lock:
                 dev_id = (self._ws_clients.get(ws) or {}).get("device_id", "")
-            handoff = self.trigger_handoff_to_phone(token=token, target_device_id=dev_id)
+            handoff = await self.trigger_handoff_to_phone_async(token=token, target_device_id=dev_id, emit_ws=False)
             await ws.send_json({"type": "handoff_to_phone", "data": handoff})
             return
 
@@ -1567,7 +1927,7 @@ class RemoteConnectServer(QObject):
             self._dispatch_engine_command(action, payload)
             # Send immediate fresh snapshot back
             await asyncio.sleep(0.05)
-            snap = self._build_playback_snapshot(include_queue=False, token=token)
+            snap = await self._build_playback_snapshot_async(include_queue=False, token=token)
             await ws.send_json({"type": "playback_update", "data": snap})
 
     def _dispatch_engine_command(self, action: str, payload: Dict[str, Any]) -> None:
@@ -1627,9 +1987,7 @@ class RemoteConnectServer(QObject):
                 elif action == "set_repeat":
                     mode_map = {"none": "None", "all": "Playlist", "one": "Track"}
                     target = mode_map.get(str(payload.get("mode", "none")).lower(), "None")
-                    self.engine.loop_status = target
-                    self.config.set("loop_mode", target)
-                    self.engine.loop_status_changed.emit(target)
+                    self.engine.set_loop_status(target)
                 elif action == "toggle_favorite":
                     curr = self.engine.current_track
                     if curr:

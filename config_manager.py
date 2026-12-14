@@ -435,7 +435,7 @@ class ConfigManager:
 
 
 _global_config_instance: Optional[ConfigManager] = None
-_config_singleton_lock = threading.Lock()
+_config_singleton_lock = threading.RLock()
 
 
 def get_config_manager() -> ConfigManager:

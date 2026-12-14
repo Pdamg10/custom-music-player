@@ -7,9 +7,10 @@ import sqlite3
 import threading
 import time
 import unicodedata
+import weakref
 from contextlib import contextmanager
 from logging.handlers import RotatingFileHandler
-from typing import Any, Callable, Dict, Generator, List, Optional
+from typing import Any, Callable, Dict, Generator, List, Optional, Tuple
 
 from config_manager import CONFIG_DIR
 from library_manager import LOADING_METADATA, UNKNOWN_ALBUM, UNKNOWN_ARTIST
@@ -111,60 +112,94 @@ class DatabaseManager:
             return cls._instance
 
     def __init__(self, db_path: Optional[str] = None) -> None:
-        if getattr(self, "_initialized", False):
-            return
+        with self._lock:
+            if getattr(self, "_initialized", False):
+                return
 
-        self.db_path = db_path or DB_PATH
-        os.makedirs(os.path.dirname(self.db_path), exist_ok=True)
-        self._thread_local = threading.local()
-        self._init_db()
+            self.db_path = db_path or DB_PATH
+            os.makedirs(os.path.dirname(self.db_path), exist_ok=True)
+            self._thread_local = threading.local()
+            self._conns_lock = threading.Lock()
+            self._open_conns: set[sqlite3.Connection] = set()
+            self._init_db()
 
-        # Worker persistente en segundo plano con cola FIFO para escrituras asíncronas
-        self._write_queue: queue.Queue = queue.Queue()
-        self._write_worker = threading.Thread(
-            target=self._write_worker_loop,
-            daemon=True,
-            name="DatabaseWriteWorker",
-        )
-        self._write_worker.start()
+            # Worker persistente en segundo plano con cola FIFO para escrituras asíncronas
+            self._write_queue: queue.Queue = queue.Queue()
+            self._write_worker = threading.Thread(
+                target=self._write_worker_loop,
+                daemon=True,
+                name="DatabaseWriteWorker",
+            )
+            self._write_worker.start()
 
-        self._initialized = True
+            self._initialized = True
 
     def _get_connection(self) -> sqlite3.Connection:
         """Retorna una conexión SQLite por hilo con Foreign Keys y WAL habilitados."""
         conn = getattr(self._thread_local, "conn", None)
         if conn is None:
-            conn = sqlite3.connect(self.db_path, timeout=30.0)
+            conn = sqlite3.connect(self.db_path, timeout=30.0, check_same_thread=False)
             conn.row_factory = sqlite3.Row
             # Bloqueante 3: PRAGMA foreign_keys = ON en cada nueva conexión
             conn.execute("PRAGMA foreign_keys = ON;")
             conn.execute("PRAGMA journal_mode = WAL;")
             conn.execute("PRAGMA synchronous = NORMAL;")
             conn.execute("PRAGMA busy_timeout = 5000;")
-            # Optimizaciones de rendimiento de memoria, I/O y ordenamiento
-            conn.execute("PRAGMA cache_size = -64000;")  # 64 MB de caché en RAM
-            conn.execute("PRAGMA mmap_size = 268435456;")  # 256 MB memory-mapped zero-copy I/O
-            conn.execute("PRAGMA temp_store = MEMORY;")  # Tablas temporales e índices en memoria
+            # Caché grande solo en el hilo principal y el write worker; hilos efímeros usan caché moderada
+            is_primary = threading.current_thread().name in ("MainThread", "DatabaseWriteWorker")
+            conn.execute("PRAGMA cache_size = -32000;" if is_primary else "PRAGMA cache_size = -4000;")
+            if is_primary:
+                conn.execute("PRAGMA mmap_size = 134217728;")  # 128 MB mmap en hilos persistentes
+            conn.execute("PRAGMA temp_store = MEMORY;")
             self._thread_local.conn = conn
+            with self._conns_lock:
+                self._open_conns.add(conn)
+            try:
+                weakref.finalize(threading.current_thread(), self._reap_connection, conn)
+            except TypeError:
+                pass
         return conn
+
+    def _reap_connection(self, conn: sqlite3.Connection) -> None:
+        with self._conns_lock:
+            self._open_conns.discard(conn)
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+    def _close_thread_connection(self) -> None:
+        conn = getattr(self._thread_local, "conn", None)
+        if conn is not None:
+            self._thread_local.conn = None
+            with self._conns_lock:
+                self._open_conns.discard(conn)
+            try:
+                conn.close()
+            except Exception:
+                pass
 
     def _write_worker_loop(self) -> None:
         """Hilo de fondo persistente que procesa escrituras en cola secuencialmente."""
-        self._get_connection()
-        while True:
-            try:
-                task = self._write_queue.get()
-                if task is None:
-                    break
-                func, args, kwargs = task
+        try:
+            self._get_connection()
+            while True:
                 try:
-                    func(*args, **kwargs)
+                    task = self._write_queue.get()
+                    if task is None:
+                        self._write_queue.task_done()
+                        break
+                    func, args, kwargs = task
+                    try:
+                        func(*args, **kwargs)
+                    except Exception as e:
+                        _logger.exception("Error ejecutando escritura en worker: %s", e)
+                    finally:
+                        self._write_queue.task_done()
                 except Exception as e:
-                    _logger.exception("Error ejecutando escritura en worker: %s", e)
-                finally:
-                    self._write_queue.task_done()
-            except Exception as e:
-                _logger.exception("Excepción en worker loop: %s", e)
+                    _logger.exception("Excepción en worker loop: %s", e)
+        finally:
+            self._close_thread_connection()
 
     def enqueue_write(self, func: Callable, *args: Any, **kwargs: Any) -> None:
         """Encola una operación de escritura para ejecución asíncrona sin bloquear el hilo emisor."""
@@ -172,32 +207,34 @@ class DatabaseManager:
 
     def shutdown(self, timeout: float = 3.0) -> None:
         """Cierre ordenado del worker de escritura asegurando que no se pierdan datos pendientes."""
-        if not getattr(self, "_write_worker", None) or not self._write_worker.is_alive():
-            return
-        try:
-            # Enviar centinela de parada al worker persistente
-            self._write_queue.put(None)
-            self._write_worker.join(timeout=timeout)
-        except Exception as e:
-            _logger.error("Error durante shutdown: %s", e)
-        finally:
-            conn = getattr(self._thread_local, "conn", None)
-            if conn:
-                try:
-                    conn.close()
-                except Exception:
-                    pass
-                self._thread_local.conn = None
+        worker = getattr(self, "_write_worker", None)
+        if worker and worker.is_alive():
+            try:
+                self._write_queue.put(None)
+                worker.join(timeout=timeout)
+            except Exception as e:
+                _logger.error("Error durante shutdown: %s", e)
+        self._close_thread_connection()
+        with self._conns_lock:
+            remaining = list(self._open_conns)
+            self._open_conns.clear()
+        for conn in remaining:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
     @contextmanager
     def _transaction(self) -> Generator[sqlite3.Cursor, None, None]:
         conn = self._get_connection()
         cursor = conn.cursor()
         try:
+            cursor.execute("BEGIN IMMEDIATE;")
             yield cursor
             conn.commit()
         except Exception:
-            conn.rollback()
+            if conn.in_transaction:
+                conn.rollback()
             raise
 
     def _init_db(self) -> None:
@@ -444,6 +481,13 @@ class DatabaseManager:
                                 (idx, pl_id, r["track_id"]),
                             )
 
+                    # 4b. Preservar traducciones de letras asociadas al track antiguo antes del DELETE CASCADE
+                    cur.execute(
+                        "UPDATE OR IGNORE lyrics_translations SET track_id = ? WHERE track_id = ?;",
+                        (new_track_id, old_track_id),
+                    )
+                    cur.execute("DELETE FROM lyrics_translations WHERE track_id = ?;", (old_track_id,))
+
                     # 5. Eliminar el registro antiguo de tracks y actualizar el registro canónico consolidado
                     cur.execute("DELETE FROM tracks WHERE track_id = ?;", (old_track_id,))
                     cur.execute(
@@ -514,7 +558,7 @@ class DatabaseManager:
             length_sec = int(t.get("length_sec") or t.get("duration") or 0)
             art_url = t.get("art_url") or ""
             custom_art_url = t.get("custom_art_url") or ""
-            tid = t.get("track_id") or compute_canonical_track_id(artist, album, title, fpath)
+            tid = compute_canonical_track_id(artist, album, title, fpath)
             prepared_data.append(
                 (tid, fpath, title, artist, album, length_sec, art_url, custom_art_url)
             )
@@ -523,13 +567,14 @@ class DatabaseManager:
             return 0
 
         inserted_count = 0
+        # En conflicto por file_path preservamos tracks.track_id existente para no sobrescribir
+        # IDs canónicos SHA256 con hashes MD5 ni disparar cascadas innecesarias en cada escaneo.
         sql = """
             INSERT INTO tracks (
                 track_id, file_path, title, artist, album, length_sec, art_url, custom_art_url, play_count, last_played_at
             )
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0)
             ON CONFLICT(file_path) DO UPDATE SET
-                track_id = excluded.track_id,
                 title = excluded.title,
                 artist = excluded.artist,
                 album = excluded.album,
@@ -1050,9 +1095,51 @@ class DatabaseManager:
         row = cur.fetchone()
         return (row["custom_art_url"] or "") if row else ""
 
+    def get_track_by_id(self, track_id: str) -> Optional[Dict[str, Any]]:
+        """Búsqueda O(1) por clave primaria track_id (o file_path) sin escanear toda la biblioteca."""
+        if not track_id:
+            return None
+        conn = self._get_connection()
+        cur = conn.cursor()
+        cur.execute(
+            """
+            SELECT track_id, file_path, title, artist, album,
+                   length_sec, art_url, COALESCE(custom_art_url, '') AS custom_art_url,
+                   play_count, last_played_at
+            FROM tracks
+            WHERE track_id = ? OR file_path = ?
+            LIMIT 1;
+            """,
+            (track_id, track_id),
+        )
+        row = cur.fetchone()
+        return dict(row) if row else None
+
+    def merge_play_stats_batch(self, updates: List[Tuple[str, int, int]]) -> int:
+        """Persiste estadísticas de reproducción fusionadas desde dispositivos móviles (track_id, count, last_played)."""
+        if not updates:
+            return 0
+        updated = 0
+        with self._transaction() as cur:
+            for tid, count, last_played in updates:
+                if not tid:
+                    continue
+                cur.execute(
+                    """
+                    UPDATE tracks
+                    SET play_count = MAX(play_count, ?),
+                        last_played_at = MAX(last_played_at, ?)
+                    WHERE track_id = ?;
+                    """,
+                    (int(count), int(last_played), tid),
+                )
+                updated += cur.rowcount
+        return updated
+
     def get_all_tracks(self, sort_by: str = "recent") -> List[Dict[str, Any]]:
         """Devuelve todas las canciones del catálogo maestro ordenadas según el criterio seleccionado."""
         order_clauses = {
+            "none": "t.rowid DESC",
             "recent": "t.rowid DESC",
             "title_asc": "t.title COLLATE NOCASE ASC",
             "title_desc": "t.title COLLATE NOCASE DESC",
@@ -1073,6 +1160,7 @@ class DatabaseManager:
                    t.length_sec, t.art_url, COALESCE(t.custom_art_url, '') AS custom_art_url,
                    t.play_count, t.last_played_at
             FROM tracks t
+            WHERE t.file_path NOT LIKE 'unknown_path_%'
             ORDER BY {order_sql};
             """
         )
@@ -1092,10 +1180,12 @@ class DatabaseManager:
 
 
 _global_db_instance: Optional[DatabaseManager] = None
+_db_singleton_lock = threading.Lock()
 
 
 def get_database_manager() -> DatabaseManager:
     global _global_db_instance
-    if _global_db_instance is None:
-        _global_db_instance = DatabaseManager()
-    return _global_db_instance
+    with _db_singleton_lock:
+        if _global_db_instance is None:
+            _global_db_instance = DatabaseManager()
+        return _global_db_instance

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from typing import Any, List, Optional
 
+from PyQt6 import sip
 from PyQt6.QtCore import Qt, QTimer
 from PyQt6.QtGui import QPixmap
 from PyQt6.QtWidgets import (
@@ -266,7 +267,7 @@ class RemoteConnectDialog(QDialog):
         cached_qr = getattr(self.remote_server, "_cached_qr_png", None)
         if defer_qr_if_uncached and not cached_qr:
             self.qr_label.setText("Generando QR...")
-            QTimer.singleShot(15, self._render_qr_deferred)
+            QTimer.singleShot(15, lambda: self._render_qr_deferred() if not sip.isdeleted(self) else None)
         else:
             png_bytes = self.remote_server.generate_qr_png_bytes()
             self._apply_qr_bytes(png_bytes)
@@ -295,12 +296,12 @@ class RemoteConnectDialog(QDialog):
 
     def _on_output_pc(self) -> None:
         if self.remote_server:
-            self.remote_server.set_active_output_device("pc", send_handoff=False)
+            self.remote_server.set_active_output_device("pc", send_handoff=True)
 
     def _on_regen_pin(self) -> None:
         if self.remote_server:
+            # regenerate_pin() ya emite pin_changed -> _refresh_all()
             self.remote_server.regenerate_pin()
-            self._refresh_all()
 
     def _on_handoff_to_phone(self) -> None:
         if self.remote_server:

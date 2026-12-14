@@ -248,6 +248,7 @@ class AudioOutputMonitor(QObject):
         self._media_devices = QMediaDevices(self)
         self.device_type: str = "speaker"
         self.device_name: str = ""
+        self.device_id: str = ""
         self._refresh_device(emit_signal=False)
         try:
             self._media_devices.audioOutputsChanged.connect(self._on_outputs_changed)
@@ -260,9 +261,10 @@ class AudioOutputMonitor(QObject):
             desc = dev.description() if dev and not dev.isNull() else ""
             dev_id = bytes(dev.id()).decode("utf-8", errors="ignore") if dev and not dev.isNull() else ""
             new_type = classify_output_device(desc, dev_id)
-            if new_type != self.device_type or desc != self.device_name:
+            if new_type != self.device_type or desc != self.device_name or dev_id != self.device_id:
                 self.device_type = new_type
                 self.device_name = desc
+                self.device_id = dev_id
                 if emit_signal:
                     self.output_device_changed.emit(self.device_type, self.device_name)
         except Exception:

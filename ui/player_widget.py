@@ -961,6 +961,29 @@ class BackgroundContainer(QWidget):
             if self.is_video_active and self.video_player and self.video_player.playbackState() != QMediaPlayer.PlaybackState.PlayingState:
                 self.video_player.play()
 
+    def showEvent(self, event: Any) -> None:
+        super().showEvent(event)
+        if not self._suspended:
+            if self.is_transitioning and hasattr(self, 'fade_timer') and not self.fade_timer.isActive():
+                self.fade_timer.start()
+            if self.slideshow_enabled and self.background_type == "image" and len(self.images_list) > 1 and not self.slideshow_timer.isActive():
+                self.slideshow_timer.start(self.interval_sec * 1000)
+            if hasattr(self, '_bg_gif') and self._bg_gif:
+                self._bg_gif.setPaused(False)
+            if self.is_video_active and self.video_player and self.video_player.playbackState() != QMediaPlayer.PlaybackState.PlayingState:
+                self.video_player.play()
+
+    def hideEvent(self, event: Any) -> None:
+        super().hideEvent(event)
+        if hasattr(self, 'fade_timer') and self.fade_timer.isActive():
+            self.fade_timer.stop()
+        if hasattr(self, 'slideshow_timer') and self.slideshow_timer.isActive():
+            self.slideshow_timer.stop()
+        if hasattr(self, '_bg_gif') and self._bg_gif:
+            self._bg_gif.setPaused(True)
+        if self.video_player and self.video_player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
+            self.video_player.pause()
+
     def set_throttled(self, throttled: bool) -> None:
         self._throttled = bool(throttled)
 
@@ -3890,6 +3913,7 @@ class FloatingMusicPlayer(QWidget):
             return
 
         if active_art.startswith("http://") or active_art.startswith("https://"):
+            self._pending_active_art_url = active_art
             pix = get_cached_pixmap(active_art, 250, 250)
             if not pix or pix.isNull():
                 failed_urls = getattr(self, "_failed_art_urls", None)
@@ -3908,36 +3932,50 @@ class FloatingMusicPlayer(QWidget):
                     req = QNetworkRequest(QUrl(active_art))
                     self.net_manager.get(req)
                 return
+        else:
+            self._pending_active_art_url = ""
 
         self._apply_resolved_album_art_for_mode(current_mode, active_art, p_active)
 
     @pyqtSlot(QNetworkReply)
     def _on_art_download_finished(self, reply: QNetworkReply):
+        req_url = reply.request().url().toString()
         url_str = reply.url().toString()
         inflight_urls = getattr(self, "_inflight_art_urls", None)
         if inflight_urls is not None:
+            inflight_urls.discard(req_url)
             inflight_urls.discard(url_str)
         failed_urls = getattr(self, "_failed_art_urls", None)
         if failed_urls is None:
             self._failed_art_urls = set()
             failed_urls = self._failed_art_urls
 
-        is_current = (url_str == (self.current_art_url or ""))
+        pending_url = getattr(self, "_pending_active_art_url", "") or (self.current_art_url or "")
+        is_current = bool(pending_url) and (req_url == pending_url or url_str == pending_url)
         if reply.error() == QNetworkReply.NetworkError.NoError:
             data = reply.readAll()
             pixmap = QPixmap()
             pixmap.loadFromData(data)
             if not pixmap.isNull():
                 from ui.image_cache import put_cached_pixmap
-                put_cached_pixmap(url_str, pixmap)
+                if req_url:
+                    put_cached_pixmap(req_url, pixmap)
+                if url_str and url_str != req_url:
+                    put_cached_pixmap(url_str, pixmap)
                 if is_current:
-                    self.load_album_art(self.current_art_url)
+                    self.load_album_art(pending_url)
             else:
-                failed_urls.add(url_str)
+                if req_url:
+                    failed_urls.add(req_url)
+                if url_str:
+                    failed_urls.add(url_str)
                 if is_current:
                     self.set_art_placeholder()
         else:
-            failed_urls.add(url_str)
+            if req_url:
+                failed_urls.add(req_url)
+            if url_str:
+                failed_urls.add(url_str)
             if is_current:
                 self.set_art_placeholder()
         reply.deleteLater()

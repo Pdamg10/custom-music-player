@@ -29,6 +29,8 @@ _STYLE_BUTTON_LABELS = {
     "essential": "🎬 Essential",
 }
 
+_RETIRING_LYRICS_FETCHERS: set = set()
+
 
 class LyricLineWidget(QLabel):
     """Línea de letra interactiva con soporte multilingüe (Original / Romaji / Traducción) y sincronización temporal con paleta adaptativa."""
@@ -834,7 +836,7 @@ class LyricsDisplayWidget(QWidget):
 
     def _on_lyrics_loaded(self, raw_text: str, parsed_lines: list, is_synced: bool) -> None:
         sender = self.sender()
-        if sender is not None and self.fetcher_thread is not None and sender is not self.fetcher_thread:
+        if sender is not None and sender is not self.fetcher_thread:
             return
         self.original_lyrics_lines = list(parsed_lines)
         self.lyrics_lines = list(parsed_lines)
@@ -852,7 +854,7 @@ class LyricsDisplayWidget(QWidget):
 
     def _on_lyrics_not_found(self) -> None:
         sender = self.sender()
-        if sender is not None and self.fetcher_thread is not None and sender is not self.fetcher_thread:
+        if sender is not None and sender is not self.fetcher_thread:
             return
         self._clear_layout()
         self._show_message("♪ Sin letras disponibles para esta pista")
@@ -1368,7 +1370,18 @@ class LyricsDisplayWidget(QWidget):
                         f.requestInterruption()
                         f.quit()
                         f.wait(200)
-                    if not f.isRunning():
+                    if f.isRunning():
+                        _RETIRING_LYRICS_FETCHERS.add(f)
+                        try:
+                            f.finished.connect(
+                                lambda thread=f: (
+                                    _RETIRING_LYRICS_FETCHERS.discard(thread),
+                                    thread.deleteLater() if not sip.isdeleted(thread) else None,
+                                )
+                            )
+                        except Exception:
+                            pass
+                    else:
                         f.deleteLater()
             except Exception:
                 pass

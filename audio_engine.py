@@ -216,14 +216,25 @@ class AudioEngine(QObject):
 
     @pyqtSlot(str, str)
     def _on_output_device_changed(self, device_type: str, device_name: str) -> None:
-        """Re-adapta el DSP en vivo al conectar/desconectar parlantes, Bluetooth o cable."""
+        """Re-adapta el DSP en vivo y mantiene el audio fluido al cambiar parlantes, Bluetooth o cable."""
         if self._using_mpv:
+            try:
+                if hasattr(self.player, "_set_prop_str"):
+                    self.player._set_prop_str("audio-device", "auto")
+            except Exception:
+                pass
             self._apply_adaptive_dsp(self._current_quality)
         else:
             try:
+                was_playing = self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState
+                pos_ms = int(self.player.position()) if was_playing else 0
                 default_dev = QMediaDevices.defaultAudioOutput()
                 if default_dev and not default_dev.isNull() and hasattr(self.audio_output, "setDevice"):
                     self.audio_output.setDevice(default_dev)
+                if was_playing and self.player.playbackState() != QMediaPlayer.PlaybackState.PlayingState:
+                    if pos_ms > 0:
+                        self.player.setPosition(pos_ms)
+                    self.player.play()
             except Exception:
                 pass
 
